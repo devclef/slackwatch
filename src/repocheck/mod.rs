@@ -336,6 +336,16 @@ where
     Ok((all_tags, exhausted))
 }
 
+/// Identify the repository an image's tags are listed from
+/// (`registry/repository`, without tag or digest), so callers can tell
+/// when two images share a tag list.
+pub fn repository_key(image: &str) -> String {
+    match Reference::try_from(image) {
+        Ok(reference) => format!("{}/{}", reference.registry(), reference.repository()),
+        Err(_) => image.to_owned(),
+    }
+}
+
 /// Fetch all tags for `image` from its registry.
 ///
 /// `max_pages` bounds how many `tags/list` pages are followed (each page
@@ -556,6 +566,16 @@ mod tests {
             envelope,
             url: "https://ghcr.io/v2/foo/tags/list".to_string(),
         }
+    }
+
+    #[test]
+    fn repository_key_ignores_the_tag() {
+        assert_eq!(
+            repository_key("ghcr.io/immich-app/immich-server:v3.3.1"),
+            repository_key("ghcr.io/immich-app/immich-server:v3.4.0"),
+        );
+        assert_eq!(repository_key("ghcr.io/foo/bar:1"), "ghcr.io/foo/bar");
+        assert_ne!(repository_key("ghcr.io/foo/bar:1"), repository_key("ghcr.io/foo/baz:1"));
     }
 
     #[test]

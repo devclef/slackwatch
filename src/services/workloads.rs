@@ -3,11 +3,12 @@ use crate::database::client::get_latest_scan_id;
 use crate::kubernetes::client::{find_enabled_workloads, find_specific_workload};
 use crate::models::{UpdateStatus, Workload};
 use crate::notifications::ntfy::send_batch_notification;
-use crate::repocheck::get_tags_for_image;
+use crate::repocheck::{get_tags_for_image, repository_key};
 use crate::services::auto_upgrade::{
     apply_auto_upgrade, select_auto_upgrade_target, AutoUpgradeOutcome, AutoUpgradePolicy,
 };
 use regex::Regex;
+use std::collections::HashMap;
 use semver::Version;
 
 pub async fn update_single_workload(current_workload: Workload, max_pages: usize) -> Result<(), String> {
@@ -35,9 +36,11 @@ pub async fn fetch_and_update_all_watched(max_pages: usize) -> Result<(), String
     let scan_id = get_latest_scan_id().unwrap_or(0) + 1;
     let mut results: Vec<ScanResult> = Vec::new();
 
+    let mut tag_cache = TagCache::new();
+
     for workload in workloads {
-        // Fetch tags once: scan_workload does the full fetch and comparison.
-        let result = scan_or_error(&workload, max_pages).await;
+        let scanned = scan_workload_cached(&workload, max_pages, &mut tag_cache).await;
+        let result = result_or_error(&workload, scanned);
         store_scan(&result.workload, scan_id)?;
         results.push(result);
     }
@@ -57,7 +60,11 @@ pub struct ScanResult {
 /// Scan a workload, turning a scan failure into a workload carrying the
 /// error so it is still stored and shown.
 async fn scan_or_error(workload: &Workload, max_pages: usize) -> ScanResult {
-    match scan_workload(workload, max_pages).await {
+    result_or_error(workload, scan_workload(workload, max_pages).await)
+}
+
+fn result_or_error(workload: &Workload, scanned: Result<ScanResult, String>) -> ScanResult {
+    match scanned {
         Ok(result) => result,
         Err(e) => {
             log::error!("Scan error for workload {}: {}", workload.name, e);
@@ -243,8 +250,40 @@ pub async fn parse_tags(workload: &Workload, max_pages: usize) -> Result<Workloa
 }
 
 pub async fn scan_workload(workload: &Workload, max_pages: usize) -> Result<ScanResult, String> {
-     let (mut tags, exhausted) = get_tags_for_image(&workload.image, max_pages).await.map_err(|e| e.to_string())?;
-     tags.sort();
+    let (tags, exhausted) = get_tags_for_image(&workload.image, max_pages).await.map_err(|e| e.to_string())?;
+    evaluate_tags(workload, tags, exhausted)
+}
+
+/// Tag lists fetched during one full scan, keyed by repository, so an
+/// image shared by several workloads is fetched from its registry once.
+type TagCache = HashMap<String, Result<(Vec<String>, bool), String>>;
+
+/// Like [`scan_workload`], but reuses the tag list (or fetch error) of a
+/// repository already seen in this scan.
+async fn scan_workload_cached(
+    workload: &Workload,
+    max_pages: usize,
+    cache: &mut TagCache,
+) -> Result<ScanResult, String> {
+    let key = repository_key(&workload.image);
+    let fetched = match cache.get(&key) {
+        Some(hit) => {
+            log::info!("Reusing tags already fetched for {} in this scan", key);
+            hit.clone()
+        }
+        None => {
+            let fetched = get_tags_for_image(&workload.image, max_pages).await.map_err(|e| e.to_string());
+            cache.insert(key, fetched.clone());
+            fetched
+        }
+    };
+    let (tags, exhausted) = fetched?;
+    evaluate_tags(workload, tags, exhausted)
+}
+
+/// Compare a workload against its repository's tag list.
+fn evaluate_tags(workload: &Workload, mut tags: Vec<String>, exhausted: bool) -> Result<ScanResult, String> {
+    tags.sort();
 
     // Validate and compile include patterns, capturing errors
     let include_patterns: Result<Vec<Regex>, String> = workload

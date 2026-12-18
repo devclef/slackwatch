@@ -34,7 +34,7 @@ config:
     #run at startup, otherwise blank page until first run. App is stateless at the moment.
     run_at_startup: false
     #max tags/list pages fetched per image before a scan is marked exhausted (100 ~= 100k tags)
-    registry_max_pages: 100
+    registry_max_pages: 500
 
   notifications:
     ntfy:

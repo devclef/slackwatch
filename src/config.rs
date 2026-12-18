@@ -24,9 +24,10 @@ impl Default for System {
 }
 
 /// Default cap on `tags/list` pages fetched per image. GHCR caps each page
-/// at 1000 tags, so the default covers ~100k tags — comfortably past the
-/// heaviest known repos (e.g. ghcr.io/immich-app/immich-server, ~32k tags).
-pub const DEFAULT_REGISTRY_MAX_PAGES: usize = 100;
+/// at 1000 tags, so the default covers ~500k tags — about twice the
+/// heaviest known repo (ghcr.io/immich-app/immich-machine-learning, ~236k
+/// tags in December 2026).
+pub const DEFAULT_REGISTRY_MAX_PAGES: usize = 500;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[allow(unused)]
