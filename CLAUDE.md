@@ -136,4 +136,5 @@ mdbook build
 - The backend serves the React SPA from `frontend/dist/` — production builds require `npm run build` first.
 - GitOps operations clone repos to `/tmp/repos/<name>`, edit YAML files matching Deployment/StatefulSet specs, then commit and push to `refs/heads/main`.
 - Image tag fetching uses OCI distribution protocol with pagination support. The page budget is configurable via `system.registry_max_pages` (default 100 ≈ 100k tags at GHCR's 1000/page cap); when it runs out the scan is flagged *Scan Exhausted* but still reports the best update found in the collected tags.
+- Registry rate limits (429) are handled by an adaptive per-registry delay in `repocheck/mod.rs` (`Pace`): it doubles on each 429 (250ms up to 8s), decays 10% per successful page, and is shared by all images on the same registry. An image is given up on only after 7 consecutive 429s on one page.
 - The database stores full scan history (not just latest), enabling trend tracking across scans.

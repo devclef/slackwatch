@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use oci_distribution::client::{Client, ClientConfig};
 use oci_distribution::errors::{OciDistributionError, OciErrorCode};
@@ -11,15 +13,23 @@ use oci_distribution::Reference;
 /// HTTP client without any timeout, so a stalled response (observed on
 /// registry-1.docker.io) would otherwise block the whole scan forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum number of retries per page after the initial attempt.
-const MAX_RETRIES: usize = 3;
-/// Initial backoff between retries; doubles per attempt (2s, 4s, 8s).
-const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
-/// Total wall-clock budget for retrying a single image. Docker Hub's
-/// anonymous rate-limit window is 6 hours, so retrying a persistent 429
-/// for over a minute per page just makes scans appear hung; give up
-/// quickly and move on to the next workload.
-const RETRY_BUDGET: Duration = Duration::from_secs(30);
+/// Maximum number of retries per page after a timed-out request.
+const MAX_TIMEOUT_RETRIES: usize = 3;
+/// Backoff after the first timeout; doubles per attempt (2s, 4s, 8s).
+const FIRST_TIMEOUT_DELAY: Duration = Duration::from_secs(2);
+/// Maximum number of consecutive rate-limited (429) answers tolerated for a
+/// single page. With the pace doubling from `MIN_PACE` up to `MAX_PACE`
+/// that is roughly 25s of waiting before the image is given up on, so a
+/// registry that refuses persistently (Docker Hub's anonymous window is 6
+/// hours) cannot stall the scan.
+const MAX_RATE_LIMIT_RETRIES: usize = 7;
+/// Delay between requests after the first 429 from a registry.
+const MIN_PACE: Duration = Duration::from_millis(250);
+/// Upper bound for the delay between requests to one registry. A registry
+/// asking (via its retry-after hint) for more than this is not waited for.
+const MAX_PACE: Duration = Duration::from_secs(8);
+/// Once the pace has decayed below this it is dropped entirely.
+const PACE_FLOOR: Duration = Duration::from_millis(50);
 /// Tags per page requested from the registry. GHCR caps each page at
 /// 1000 tags regardless of `n`, so the effective page size there is 1000.
 const PAGE_SIZE: Option<usize> = Some(1500);
@@ -65,71 +75,156 @@ fn is_rate_limited(err: &OciDistributionError) -> bool {
     }
 }
 
-/// Fetch one page of tags, retrying rate-limited (429) and timed-out
-/// requests with exponential backoff. Retries stop after `MAX_RETRIES`
-/// attempts or once `retry_deadline` has passed, whichever comes first.
+/// Parse a Go-style duration such as `186.145µs`, `1.5s` or `2m3s`.
+fn parse_go_duration(text: &str) -> Option<Duration> {
+    const UNITS: [(&str, f64); 7] = [
+        ("ns", 1e-9),
+        ("µs", 1e-6),
+        ("μs", 1e-6),
+        ("us", 1e-6),
+        ("ms", 1e-3),
+        ("s", 1.0),
+        ("m", 60.0),
+    ];
+    let mut rest = text.trim();
+    let mut secs = 0.0;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter(|&i| i > 0)?;
+        let value: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let (unit, scale) = if let Some(r) = rest.strip_prefix('h') {
+            (rest.len() - r.len(), 3600.0)
+        } else {
+            let (u, scale) = UNITS.iter().find(|(u, _)| rest.starts_with(u))?;
+            (u.len(), *scale)
+        };
+        rest = &rest[unit..];
+        secs += value * scale;
+    }
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+/// GHCR puts the wait it asks for into the 429 error message
+/// (`retry-after: 186.145µs, allowed: 44000/minute`) rather than a header
+/// we can reach through oci-distribution. Extract it when present.
+fn retry_after_hint(err: &OciDistributionError) -> Option<Duration> {
+    let OciDistributionError::RegistryError { envelope, .. } = err else {
+        return None;
+    };
+    envelope.errors.iter().find_map(|e| {
+        let rest = e.message.split("retry-after:").nth(1)?;
+        parse_go_duration(rest.split(',').next()?)
+    })
+}
+
+/// Adaptive delay between requests to one registry.
+///
+/// Registries rate-limit per client, so the delay is shared by every image
+/// on the same registry instead of being relearned per image. It starts at
+/// zero, doubles on every 429 and decays by 10% per successful request, so
+/// requests settle just below the rate the registry currently allows
+/// instead of repeatedly bursting into the limit.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Pace(Duration);
+
+impl Pace {
+    fn on_success(&mut self) {
+        self.0 = self.0.mul_f64(0.9);
+        if self.0 < PACE_FLOOR {
+            self.0 = Duration::ZERO;
+        }
+    }
+
+    /// Slow down after a 429, honouring the registry's retry-after hint
+    /// when it asks for more than our own backoff.
+    fn on_rate_limited(&mut self, hint: Option<Duration>) {
+        self.0 = (self.0 * 2)
+            .max(MIN_PACE)
+            .max(hint.unwrap_or_default())
+            .min(MAX_PACE);
+    }
+}
+
+static PACES: LazyLock<Mutex<HashMap<String, Pace>>> = LazyLock::new(Default::default);
+
+fn with_pace<T>(registry: &str, f: impl FnOnce(&mut Pace) -> T) -> T {
+    let mut paces = PACES.lock().unwrap_or_else(|e| e.into_inner());
+    f(paces.entry(registry.to_owned()).or_default())
+}
+
+/// Fetch one page of tags, pacing requests to the registry's rate limit.
+///
+/// A rate-limited (429) request slows the shared per-registry [`Pace`] and
+/// is retried up to `MAX_RATE_LIMIT_RETRIES` times; a timed-out request is
+/// retried up to `MAX_TIMEOUT_RETRIES` times with exponential backoff.
 async fn fetch_tags_page(
     client: &Client,
     reference: &Reference,
     auth: &RegistryAuth,
     max_tags: Option<usize>,
     last_tag: Option<&str>,
-    retry_deadline: Instant,
 ) -> Result<Vec<String>, OciDistributionError> {
-    let mut delay = FIRST_RETRY_DELAY;
+    let registry = reference.registry();
+    let repository = reference.repository();
+    let mut rate_limited = 0usize;
+    let mut timeouts = 0usize;
 
-    for attempt in 0..=MAX_RETRIES {
-        let (err, reason) = match tokio::time::timeout(
+    loop {
+        let pace = with_pace(registry, |p| p.0);
+        if !pace.is_zero() {
+            tokio::time::sleep(pace).await;
+        }
+
+        match tokio::time::timeout(
             REQUEST_TIMEOUT,
             client.list_tags(reference, auth, max_tags, last_tag),
         )
         .await
         {
-            Ok(Ok(tags)) => return Ok(tags.tags),
-            Ok(Err(e)) if is_rate_limited(&e) => (e, "Rate limited"),
+            Ok(Ok(tags)) => {
+                with_pace(registry, Pace::on_success);
+                return Ok(tags.tags);
+            }
+            Ok(Err(e)) if is_rate_limited(&e) => {
+                rate_limited += 1;
+                let hint = retry_after_hint(&e);
+                if rate_limited > MAX_RATE_LIMIT_RETRIES || hint.is_some_and(|h| h > MAX_PACE) {
+                    log::warn!(
+                        "Giving up on tags for {repository}: still rate limited by {registry} after {rate_limited} attempts ({e})"
+                    );
+                    return Err(e);
+                }
+                let pace = with_pace(registry, |p| {
+                    p.on_rate_limited(hint);
+                    p.0
+                });
+                log::info!(
+                    "Rate limited by {registry} fetching tags for {repository}; pacing requests at {pace:?} (retry {rate_limited}/{MAX_RATE_LIMIT_RETRIES})"
+                );
+            }
             Ok(Err(e)) => return Err(e),
-            Err(_) => (
-                OciDistributionError::GenericError(Some(format!(
-                    "timed out after {:?} listing tags for {}",
-                    REQUEST_TIMEOUT,
-                    reference.repository()
-                ))),
-                "Timed out",
-            ),
-        };
-
-        if attempt == MAX_RETRIES {
-            log::warn!(
-                "Giving up on tags for {} after {} attempts: {}",
-                reference.repository(),
-                attempt + 1,
-                err
-            );
-            return Err(err);
+            Err(_) => {
+                timeouts += 1;
+                let err = OciDistributionError::GenericError(Some(format!(
+                    "timed out after {REQUEST_TIMEOUT:?} listing tags for {repository}"
+                )));
+                if timeouts > MAX_TIMEOUT_RETRIES {
+                    log::warn!("Giving up on tags for {repository} after {timeouts} attempts: {err}");
+                    return Err(err);
+                }
+                let delay = FIRST_TIMEOUT_DELAY * 2u32.pow(timeouts as u32 - 1);
+                log::warn!(
+                    "{err}. Retrying in {delay:?} (attempt {timeouts}/{MAX_TIMEOUT_RETRIES})"
+                );
+                tokio::time::sleep(delay).await;
+            }
         }
-        if Instant::now() >= retry_deadline {
-            log::warn!(
-                "Giving up on tags for {}: retry budget {:?} exhausted ({})",
-                reference.repository(),
-                RETRY_BUDGET,
-                err
-            );
-            return Err(err);
-        }
-
-        log::warn!(
-            "{reason} fetching tags for {}: {}. Retrying in {:?} (attempt {}/{})",
-            reference.repository(),
-            err,
-            delay,
-            attempt + 1,
-            MAX_RETRIES,
-        );
-        tokio::time::sleep(delay).await;
-        delay *= 2;
     }
-
-    unreachable!()
 }
 
 /// A single `tags/list` page, owned by the caller (no borrows of the
@@ -254,12 +349,8 @@ pub async fn get_tags_for_image(
 ) -> Result<(Vec<String>, bool), Box<dyn std::error::Error>> {
     let reference = Reference::try_from(image)?;
     let auth = RegistryAuth::Anonymous;
-    let mut client = Client::new(ClientConfig::default());
+    let client = Client::new(ClientConfig::default());
     log::info!("Fetching tags for image: {:?}", reference.tag());
-
-    // Shared across all pages: once spent, a persistent 429/timeout fails
-    // the whole image quickly instead of stalling the scan.
-    let retry_deadline = Instant::now() + RETRY_BUDGET;
 
     // The closure clones the (cheap, reference-counted) client per page so
     // the boxed future owns everything it needs.
@@ -270,15 +361,7 @@ pub async fn get_tags_for_image(
         // Own the cursor so the boxed future holds no borrows of this scope.
         let last = last_tag.map(str::to_owned);
         Box::pin(async move {
-            fetch_tags_page(
-                &client,
-                &reference,
-                &auth,
-                PAGE_SIZE,
-                last.as_deref(),
-                retry_deadline,
-            )
-            .await
+            fetch_tags_page(&client, &reference, &auth, PAGE_SIZE, last.as_deref()).await
         })
     };
 
@@ -462,6 +545,65 @@ mod tests {
             "expected the full ~31k tag list, got {}",
             tags.len()
         );
+    }
+
+    fn rate_limit_error(message: &str) -> OciDistributionError {
+        let envelope = serde_json::from_value(serde_json::json!({
+            "errors": [{ "code": "TOOMANYREQUESTS", "message": message }]
+        }))
+        .unwrap();
+        OciDistributionError::RegistryError {
+            envelope,
+            url: "https://ghcr.io/v2/foo/tags/list".to_string(),
+        }
+    }
+
+    #[test]
+    fn go_durations_are_parsed() {
+        assert_eq!(parse_go_duration("186.145µs"), Some(Duration::from_nanos(186_145)));
+        assert_eq!(parse_go_duration(" 1.5s"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_go_duration("2m3s"), Some(Duration::from_secs(123)));
+        assert_eq!(parse_go_duration("40ms"), Some(Duration::from_millis(40)));
+        assert_eq!(parse_go_duration("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_go_duration(""), None);
+        assert_eq!(parse_go_duration("soon"), None);
+        assert_eq!(parse_go_duration("12"), None);
+    }
+
+    #[test]
+    fn retry_after_hint_is_read_from_ghcr_message() {
+        let err = rate_limit_error("retry-after: 186.145µs, allowed: 44000/minute");
+        assert!(is_rate_limited(&err));
+        assert_eq!(retry_after_hint(&err), Some(Duration::from_nanos(186_145)));
+        assert_eq!(retry_after_hint(&rate_limit_error("too many requests")), None);
+    }
+
+    #[test]
+    fn pace_backs_off_on_rate_limits_and_recovers() {
+        let mut pace = Pace::default();
+        pace.on_success();
+        assert_eq!(pace.0, Duration::ZERO);
+
+        // A tiny hint never undercuts our own minimum delay.
+        pace.on_rate_limited(Some(Duration::from_micros(186)));
+        assert_eq!(pace.0, MIN_PACE);
+        pace.on_rate_limited(None);
+        assert_eq!(pace.0, MIN_PACE * 2);
+        // A larger hint from the registry wins, up to the cap.
+        pace.on_rate_limited(Some(Duration::from_secs(3)));
+        assert_eq!(pace.0, Duration::from_secs(3));
+        for _ in 0..10 {
+            pace.on_rate_limited(None);
+        }
+        assert_eq!(pace.0, MAX_PACE);
+
+        // Successes decay the delay gradually, then drop it entirely.
+        pace.on_success();
+        assert!(pace.0 < MAX_PACE && pace.0 > MAX_PACE / 2);
+        for _ in 0..100 {
+            pace.on_success();
+        }
+        assert_eq!(pace.0, Duration::ZERO);
     }
 
     #[test]
