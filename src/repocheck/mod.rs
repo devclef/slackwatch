@@ -470,7 +470,7 @@ mod tests {
     async fn pagination_stops_on_repeated_page() {
         // A registry that ignores `last` returns the same page again; we
         // must stop after two fetches and not report the list as exhausted.
-        let pages = vec![tag_page(0, 150)];
+        let pages = [tag_page(0, 150)];
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_in = Arc::clone(&calls);
         let fetch = move |_last: Option<&str>| -> PageFuture<'static> {
