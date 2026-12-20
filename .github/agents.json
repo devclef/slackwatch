@@ -1,0 +1,42 @@
+{
+  "_comment": "Path ownership per role agent, read by the pr-policy check, the dispatcher and tools/project.py in devclef/oompah. Paths no role owns are owner-only: an agent PR that touches them fails the policy check.",
+  "shared": [
+    "docs/**",
+    "README.md"
+  ],
+  "roles": {
+    "backend-dev": [
+      "src/**",
+      "assets/**",
+      "Cargo.toml",
+      "Cargo.lock"
+    ],
+    "frontend-dev": [
+      "frontend/src/**",
+      "frontend/public/**",
+      "frontend/index.html",
+      "frontend/package.json",
+      "frontend/package-lock.json",
+      "frontend/vite.config.ts",
+      "frontend/tsconfig.json",
+      "frontend/tsconfig.node.json"
+    ]
+  },
+  "descriptions": {
+    "backend-dev": "slackwatch backend engineer: Rust (warp API, scheduler, Kubernetes, registry checks, GitOps, SQLite) and its tests.",
+    "frontend-dev": "slackwatch frontend engineer: the React and TypeScript app in frontend/ (Vite) and its vitest tests.",
+    "qa": "slackwatch independent reviewer: checks a PR against its ticket and CLAUDE.md, writes .qa/verdict.json."
+  },
+  "shell": [
+    "cargo *",
+    "npm *",
+    "npx *",
+    "node *"
+  ],
+  "owner_only": [],
+  "exclude_from_size": [
+    "Cargo.lock",
+    "frontend/package-lock.json"
+  ],
+  "max_changed_lines": 1500
+}
