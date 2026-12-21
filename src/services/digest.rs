@@ -1,6 +1,11 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 
-use crate::models::{DigestObservation, DigestStatus};
+use crate::database::client::{latest_digest_observation, record_digest_observation};
+use crate::models::{
+    DigestChange, DigestObservation, DigestStatus, RunningState, Workload,
+};
+use crate::repocheck::get_digest_for_image;
 
 /// Whether the digest check runs for a workload, set per workload via the
 /// `slackwatch.digest` annotation.
@@ -107,6 +112,137 @@ pub fn evaluate_digest(
         status,
         changed_at: Some(last.observed_at.clone()),
         record: None,
+    }
+}
+
+/// Registry digests looked up during one scan, keyed by image string, so an
+/// image shared by several workloads is looked up once.
+pub type DigestCache = HashMap<String, Result<Option<String>, String>>;
+
+/// Run the digest check for one scanned workload. Fills its digest fields
+/// and returns the change to notify, if this scan found a new one.
+pub async fn check_digest(
+    workload: &mut Workload,
+    enabled: bool,
+    cache: &mut DigestCache,
+) -> Option<DigestChange> {
+    // Every early return leaves these as they are outside a digest check.
+    workload.registry_digest = None;
+    workload.digest_status = DigestStatus::Unknown;
+    workload.digest_changed_at = None;
+
+    if !enabled {
+        return None;
+    }
+
+    match DigestPolicy::from_annotation(workload.digest_policy.as_deref()) {
+        Err(e) => {
+            log::warn!("Workload {}: {}", workload.name, e);
+            if workload.error.is_none() {
+                workload.error = Some(e);
+            }
+            return None;
+        }
+        Ok(DigestPolicy::Off) => return None,
+        Ok(DigestPolicy::Notify) => {}
+    }
+
+    let fetched = match cache.get(&workload.image) {
+        Some(hit) => hit.clone(),
+        None => {
+            let fetched = get_digest_for_image(&workload.image).await;
+            cache.insert(workload.image.clone(), fetched.clone());
+            fetched
+        }
+    };
+    let current = match fetched {
+        Ok(Some(digest)) => digest,
+        Ok(None) => return None,
+        Err(e) => {
+            log::warn!("Digest lookup for {}: {}", workload.name, e);
+            return None;
+        }
+    };
+
+    let last = match latest_digest_observation(&workload.name, &workload.namespace, &workload.image)
+    {
+        Ok(last) => last,
+        Err(e) => {
+            log::warn!(
+                "Could not read the latest digest observation for {}: {}",
+                workload.name, e
+            );
+            return None;
+        }
+    };
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let evaluation = evaluate_digest(
+        Some(&current),
+        workload.running_digest.as_deref(),
+        last.as_ref(),
+        &now,
+    );
+
+    workload.registry_digest = Some(current.clone());
+    workload.digest_status = evaluation.status;
+    workload.digest_changed_at = evaluation.changed_at;
+
+    let record = evaluation.record?;
+
+    match record {
+        DigestRecord::Baseline => {
+            let observation = DigestObservation {
+                digest: current,
+                previous_digest: None,
+                running_digest: workload.running_digest.clone(),
+                observed_at: now,
+            };
+            if let Err(e) = record_digest_observation(
+                &workload.name,
+                &workload.namespace,
+                &workload.image,
+                &observation,
+            ) {
+                log::warn!(
+                    "Could not record the digest baseline for {}: {}",
+                    workload.name, e
+                );
+            }
+            None
+        }
+        DigestRecord::Change { previous } => {
+            let running = match workload.running_digest.as_deref() {
+                Some(digest) if digest == current => RunningState::OnNewBuild,
+                Some(digest) if digest == previous => RunningState::OnOldBuild,
+                _ => RunningState::Unknown,
+            };
+            let observation = DigestObservation {
+                digest: current.clone(),
+                previous_digest: Some(previous.clone()),
+                running_digest: workload.running_digest.clone(),
+                observed_at: now,
+            };
+            if let Err(e) = record_digest_observation(
+                &workload.name,
+                &workload.namespace,
+                &workload.image,
+                &observation,
+            ) {
+                log::warn!(
+                    "Could not record the digest change for {}: {}",
+                    workload.name, e
+                );
+            }
+            Some(DigestChange {
+                name: workload.name.clone(),
+                namespace: workload.namespace.clone(),
+                image: workload.image.clone(),
+                previous,
+                current,
+                running,
+            })
+        }
     }
 }
 
