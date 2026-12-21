@@ -1,6 +1,6 @@
-use crate::models::{DigestStatus, UpdateStatus, Workload};
+use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, Error, Result, ToSql};
+use rusqlite::{Connection, Error, OptionalExtension, Result, ToSql};
 
 pub fn create_table_if_not_exist() -> Result<()> {
     let conn = Connection::open("data.db")?;
@@ -49,6 +49,19 @@ fn create_tables(conn: &Connection) -> Result<()> {
                    )",
         [],
     )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS digest_observations (
+                   id              INTEGER PRIMARY KEY,
+                   name            TEXT NOT NULL,
+                   namespace       TEXT NOT NULL,
+                   image           TEXT NOT NULL,
+                   digest          TEXT NOT NULL,
+                   previous_digest TEXT,
+                   running_digest  TEXT,
+                   observed_at     TEXT NOT NULL
+                   )",
+        [],
+    )?;
     Ok(())
 }
 
@@ -63,6 +76,75 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, sql_type:
         conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, sql_type), [])?;
     }
     Ok(())
+}
+
+/// The newest observation (highest id) for this workload and image string.
+pub fn latest_digest_observation(
+    name: &str,
+    namespace: &str,
+    image: &str,
+) -> Result<Option<DigestObservation>> {
+    let conn = Connection::open("data.db")?;
+    latest_digest_observation_with(&conn, name, namespace, image)
+}
+
+fn latest_digest_observation_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    image: &str,
+) -> Result<Option<DigestObservation>> {
+    conn.query_row(
+        "SELECT digest, previous_digest, running_digest, observed_at
+                   FROM digest_observations
+                   WHERE name = ?1 AND namespace = ?2 AND image = ?3
+                   ORDER BY id DESC LIMIT 1",
+        rusqlite::params![name, namespace, image],
+        |row| {
+            Ok(DigestObservation {
+                digest: row.get(0)?,
+                previous_digest: row.get(1)?,
+                running_digest: row.get(2)?,
+                observed_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Record one digest observation for this workload and image string.
+pub fn record_digest_observation(
+    name: &str,
+    namespace: &str,
+    image: &str,
+    observation: &DigestObservation,
+) -> Result<()> {
+    let conn = Connection::open("data.db")?;
+    record_digest_observation_with(&conn, name, namespace, image, observation)
+}
+
+fn record_digest_observation_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    image: &str,
+    observation: &DigestObservation,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO digest_observations
+                   (name, namespace, image, digest, previous_digest, running_digest, observed_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            name,
+            namespace,
+            image,
+            observation.digest,
+            observation.previous_digest,
+            observation.running_digest,
+            observation.observed_at,
+        ],
+    )
+    .map(|_| ())
 }
 
 /// Read an optional text column; empty strings map back to `None`.
@@ -477,5 +559,116 @@ mod tests {
         assert!(auto_upgrade_already_applied_with(&conn, "app", "default", "1.3.0").unwrap());
         assert!(!auto_upgrade_already_applied_with(&conn, "app", "default", "1.4.0").unwrap());
         assert!(!auto_upgrade_already_applied_with(&conn, "app", "other", "1.3.0").unwrap());
+    }
+
+    #[test]
+    fn latest_digest_observation_is_none_when_empty() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        // Idempotent on an already-created schema.
+        create_tables(&conn).unwrap();
+
+        let latest =
+            latest_digest_observation_with(&conn, "app", "default", "example/app:1.2.3").unwrap();
+        assert_eq!(latest, None);
+    }
+
+    #[test]
+    fn latest_digest_observation_returns_newest_for_same_image() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+
+        let baseline = DigestObservation {
+            digest: "sha256:old".to_string(),
+            previous_digest: None,
+            running_digest: None,
+            observed_at: "2026-10-25T00:00:00Z".to_string(),
+        };
+        record_digest_observation_with(&conn, "app", "default", "example/app:1.2.3", &baseline)
+            .unwrap();
+
+        let change = DigestObservation {
+            digest: "sha256:new".to_string(),
+            previous_digest: Some("sha256:old".to_string()),
+            running_digest: Some("sha256:running".to_string()),
+            observed_at: "2026-10-26T00:00:00Z".to_string(),
+        };
+        record_digest_observation_with(&conn, "app", "default", "example/app:1.2.3", &change)
+            .unwrap();
+
+        // The highest id wins, and every field round-trips.
+        let latest = latest_digest_observation_with(&conn, "app", "default", "example/app:1.2.3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest, change);
+
+        // The baseline keeps NULL for both optional digests.
+        let (previous_digest, running_digest): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT previous_digest, running_digest FROM digest_observations
+                 WHERE digest = ?1",
+                ["sha256:old"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(previous_digest, None);
+        assert_eq!(running_digest, None);
+    }
+
+    #[test]
+    fn digest_observations_are_kept_apart_by_workload_and_image() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+
+        let app_default = DigestObservation {
+            digest: "sha256:app-default".to_string(),
+            previous_digest: Some("sha256:before".to_string()),
+            running_digest: Some("sha256:running".to_string()),
+            observed_at: "2026-10-25T00:00:00Z".to_string(),
+        };
+        let other_name = DigestObservation {
+            digest: "sha256:other-name".to_string(),
+            ..app_default.clone()
+        };
+        let other_namespace = DigestObservation {
+            digest: "sha256:other-namespace".to_string(),
+            ..app_default.clone()
+        };
+        let other_image = DigestObservation {
+            digest: "sha256:other-image".to_string(),
+            ..app_default.clone()
+        };
+
+        record_digest_observation_with(&conn, "app", "default", "example/app:1.2.3", &app_default)
+            .unwrap();
+        record_digest_observation_with(&conn, "other", "default", "example/app:1.2.3", &other_name)
+            .unwrap();
+        record_digest_observation_with(
+            &conn,
+            "app",
+            "other",
+            "example/app:1.2.3",
+            &other_namespace,
+        )
+        .unwrap();
+        record_digest_observation_with(&conn, "app", "default", "example/app:2.0.0", &other_image)
+            .unwrap();
+
+        assert_eq!(
+            latest_digest_observation_with(&conn, "app", "default", "example/app:1.2.3").unwrap(),
+            Some(app_default)
+        );
+        assert_eq!(
+            latest_digest_observation_with(&conn, "other", "default", "example/app:1.2.3").unwrap(),
+            Some(other_name)
+        );
+        assert_eq!(
+            latest_digest_observation_with(&conn, "app", "other", "example/app:1.2.3").unwrap(),
+            Some(other_namespace)
+        );
+        assert_eq!(
+            latest_digest_observation_with(&conn, "app", "default", "example/app:2.0.0").unwrap(),
+            Some(other_image)
+        );
     }
 }
