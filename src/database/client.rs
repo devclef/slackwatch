@@ -32,6 +32,10 @@ fn create_tables(conn: &Connection) -> Result<()> {
     // Columns added after the initial schema; existing databases get them
     // appended so `SELECT *` column positions stay stable.
     add_column_if_missing(conn, "workloads", "auto_upgrade", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "running_digest", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "registry_digest", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "digest_status", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "digest_changed_at", "TEXT")?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS auto_upgrades (
                    id           INTEGER PRIMARY KEY,
@@ -61,41 +65,58 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, sql_type:
     Ok(())
 }
 
+/// Read an optional text column; empty strings map back to `None`.
+fn read_optional_text(row: &rusqlite::Row, column: &str) -> Option<String> {
+    row.get::<_, Option<String>>(column)
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())
+}
+
 /// Read the optional `auto_upgrade` column; empty strings are stored for
 /// workloads without the annotation and map back to `None`.
 fn read_auto_upgrade(row: &rusqlite::Row) -> Option<String> {
-    row.get::<_, Option<String>>("auto_upgrade")
-        .ok()
-        .flatten()
-        .filter(|p| !p.is_empty())
+    read_optional_text(row, "auto_upgrade")
+}
+
+fn read_digest_status(row: &rusqlite::Row) -> DigestStatus {
+    read_optional_text(row, "digest_status")
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_default()
+}
+
+fn workload_from_row(row: &rusqlite::Row<'_>) -> Result<Workload> {
+    Ok(Workload {
+        name: row.get(1)?,
+        image: row.get(2)?,
+        namespace: row.get(3)?,
+        git_ops_repo: row.get(4)?,
+        include_pattern: row.get(5)?,
+        exclude_pattern: row.get(6)?,
+        update_available: row.get(7)?,
+        current_version: row.get(8)?,
+        latest_version: row.get(9)?,
+        last_scanned: row.get(10)?,
+        git_directory: row.get(13)?,
+        scan_exhausted: row.get(14)?,
+        error: row.get(15).ok(),
+        auto_upgrade: read_auto_upgrade(row),
+        running_digest: read_optional_text(row, "running_digest"),
+        registry_digest: read_optional_text(row, "registry_digest"),
+        digest_status: read_digest_status(row),
+        digest_changed_at: read_optional_text(row, "digest_changed_at"),
+        digest_policy: None,
+    })
 }
 
 pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
     let conn = Connection::open("data.db")?;
+    return_workload_with(&conn, &name, &namespace)
+}
+
+fn return_workload_with(conn: &Connection, name: &str, namespace: &str) -> Result<Workload> {
     let mut stmt = conn.prepare("SELECT * FROM workloads WHERE name = ?1 AND namespace = ?2")?;
-    let mut workload = stmt.query_map([&name, &namespace], |row| {
-        Ok(Workload {
-            name: row.get(1)?,
-            image: row.get(2)?,
-            namespace: row.get(3)?,
-            git_ops_repo: row.get(4)?,
-            include_pattern: row.get(5)?,
-            exclude_pattern: row.get(6)?,
-            update_available: row.get(7)?,
-            current_version: row.get(8)?,
-            latest_version: row.get(9)?,
-            last_scanned: row.get(10)?,
-            git_directory: row.get(13)?,
-            scan_exhausted: row.get(14)?,
-            error: row.get(15).ok(),
-            auto_upgrade: read_auto_upgrade(row),
-            running_digest: None,
-            registry_digest: None,
-            digest_status: DigestStatus::Unknown,
-            digest_changed_at: None,
-            digest_policy: None,
-        })
-    })?;
+    let mut workload = stmt.query_map([name, namespace], workload_from_row)?;
     if let Some(w) = workload.next() {
         w
     } else {
@@ -105,6 +126,10 @@ pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
 
 pub fn return_all_workloads() -> Result<Vec<Workload>> {
     let conn = Connection::open("data.db")?;
+    return_all_workloads_with(&conn)
+}
+
+fn return_all_workloads_with(conn: &Connection) -> Result<Vec<Workload>> {
     // only get latest unique name and namespace combinations
     //let mut stmt = conn.prepare("SELECT * FROM workloads WHERE scan_id IN (SELECT MAX(scan_id) FROM workloads GROUP BY scan_type)")?;
     let mut stmt = conn.prepare("WITH MaxScanID AS (
@@ -133,29 +158,7 @@ SELECT
 FROM FilteredByScanID f
 JOIN MaxLastScanned mls ON f.name = mls.name AND f.namespace = mls.namespace AND f.last_scanned = mls.max_last_scanned
 ")?;
-    let workloads = stmt.query_map([], |row| {
-        Ok(Workload {
-            name: row.get(1)?,
-            image: row.get(2)?,
-            namespace: row.get(3)?,
-            git_ops_repo: row.get(4)?,
-            include_pattern: row.get(5)?,
-            exclude_pattern: row.get(6)?,
-            update_available: row.get(7)?,
-            current_version: row.get(8)?,
-            latest_version: row.get(9)?,
-            last_scanned: row.get(10)?,
-            git_directory: row.get(13)?,
-            scan_exhausted: row.get(14)?,
-            error: row.get(15).ok(),
-            auto_upgrade: read_auto_upgrade(row),
-            running_digest: None,
-            registry_digest: None,
-            digest_status: DigestStatus::Unknown,
-            digest_changed_at: None,
-            digest_policy: None,
-        })
-    })?;
+    let workloads = stmt.query_map([], workload_from_row)?;
     let mut result = Vec::new();
     for workload in workloads {
         result.push(workload?);
@@ -191,10 +194,14 @@ pub fn get_latest_scan_id() -> std::result::Result<i32, Error> {
 
 pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
     let conn = Connection::open("data.db")?;
+    insert_workload_with(&conn, workload, scan_id)
+}
+
+fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
     //get scan_id
     conn.execute(
-         "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade, running_digest, registry_digest, digest_status, digest_changed_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
          [
              &workload.name,
              &workload.image,
@@ -212,6 +219,10 @@ pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
              &workload.scan_exhausted.to_string(),
              workload.error.as_deref().unwrap_or(""),
              workload.auto_upgrade.as_deref().unwrap_or_default(),
+             workload.running_digest.as_deref().unwrap_or_default(),
+             workload.registry_digest.as_deref().unwrap_or_default(),
+             &workload.digest_status.to_string(),
+             workload.digest_changed_at.as_deref().unwrap_or_default(),
          ],
      ).map_err(|e| {
          log::error!("Failed to insert workload into database: {}", e);
