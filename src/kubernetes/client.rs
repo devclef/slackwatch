@@ -1,5 +1,5 @@
 // kubernetes/client.rs
-use crate::models::{UpdateStatus, Workload};
+use crate::models::{DigestStatus, UpdateStatus, Workload};
 use futures::future::join_all;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
@@ -55,6 +55,11 @@ Some(Workload {
          scan_exhausted: "False".to_string(),
          error: None,
          auto_upgrade: annotations.get("slackwatch.autoupgrade").cloned(),
+         running_digest: None,
+         registry_digest: None,
+         digest_status: DigestStatus::Unknown,
+         digest_changed_at: None,
+         digest_policy: None,
      })
  }
 

@@ -3,6 +3,61 @@ pub mod gitops_models;
 use serde::Serialize;
 use serde_derive::Deserialize;
 
+/// Outcome of the digest check for one workload in one scan.
+#[derive(
+    strum_macros::Display, strum_macros::EnumString, Debug, Serialize, Deserialize, Clone, Copy,
+    PartialEq, Eq, Default,
+)]
+pub enum DigestStatus {
+    /// No registry digest was looked up in this scan.
+    #[default]
+    Unknown,
+    Unchanged,
+    /// The tag was re-pushed and the pod has not picked the new image up.
+    Changed,
+}
+
+/// One row of `digest_observations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestObservation {
+    pub digest: String,
+    /// `None` for a baseline, the digest it replaced for a change.
+    pub previous_digest: Option<String>,
+    /// What the pod ran when this was observed.
+    pub running_digest: Option<String>,
+    pub observed_at: String,
+}
+
+/// What the pods ran when a change was detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningState {
+    OnNewBuild,
+    OnOldBuild,
+    Unknown,
+}
+
+/// A change to notify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestChange {
+    pub name: String,
+    pub namespace: String,
+    pub image: String,
+    pub previous: String,
+    pub current: String,
+    pub running: RunningState,
+}
+
+/// The first 12 hex characters of a digest, without the `sha256:` prefix.
+/// A shorter or prefix-less value is returned as it is, never panicking.
+pub fn short_digest(digest: &str) -> &str {
+    let rest = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let mut end = rest.len().min(12);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    &rest[..end]
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Workload {
     pub name: String,
@@ -22,6 +77,21 @@ pub struct Workload {
     /// (`patch`, `minor`, `major`, ...). `None` means auto-upgrade is off.
     #[serde(default)]
     pub auto_upgrade: Option<String>,
+    /// Digest of the image the pod runs, from its container status.
+    #[serde(default)]
+    pub running_digest: Option<String>,
+    /// Digest the registry reports for the workload's tag.
+    #[serde(default)]
+    pub registry_digest: Option<String>,
+    /// Outcome of the digest check; `Unknown` outside a scan.
+    #[serde(default)]
+    pub digest_status: DigestStatus,
+    /// RFC 3339 time at which the current digest change was observed.
+    #[serde(default)]
+    pub digest_changed_at: Option<String>,
+    /// Raw `slackwatch.digest` annotation. Not stored in SQLite.
+    #[serde(default)]
+    pub digest_policy: Option<String>,
 }
 
 #[derive(
@@ -55,5 +125,56 @@ mod tests {
         }"#;
         let workload: Workload = serde_json::from_str(json).unwrap();
         assert_eq!(workload.auto_upgrade, None);
+    }
+
+    #[test]
+    fn workload_without_digest_fields_still_deserializes() {
+        // Payload shape sent by API clients predating the digest check.
+        let json = r#"{
+            "name": "app", "exclude_pattern": null, "git_ops_repo": null,
+            "include_pattern": null, "update_available": "Available",
+            "git_directory": null, "image": "example/app:1.0.0",
+            "last_scanned": "now", "namespace": "default",
+            "current_version": "1.0.0", "latest_version": "1.1.0",
+            "scan_exhausted": "False", "error": null,
+            "auto_upgrade": "minor"
+        }"#;
+        let workload: Workload = serde_json::from_str(json).unwrap();
+        assert_eq!(workload.running_digest, None);
+        assert_eq!(workload.registry_digest, None);
+        assert_eq!(workload.digest_status, DigestStatus::Unknown);
+        assert_eq!(workload.digest_changed_at, None);
+        assert_eq!(workload.digest_policy, None);
+    }
+
+    #[test]
+    fn digest_status_round_trips_as_text() {
+        for status in [
+            DigestStatus::Unknown,
+            DigestStatus::Unchanged,
+            DigestStatus::Changed,
+        ] {
+            let text = serde_json::to_string(&status).unwrap();
+            assert_eq!(text, format!("\"{}\"", status));
+            assert_eq!(serde_json::from_str::<DigestStatus>(&text).unwrap(), status);
+        }
+    }
+
+    #[test]
+    fn short_digest_cuts_to_twelve_hex() {
+        assert_eq!(
+            short_digest("sha256:0123456789abcdef0123456789abcdef"),
+            "0123456789ab"
+        );
+        // The cut never splits a multi-byte character.
+        assert_eq!(short_digest("sha256:ééééééé"), "éééééé");
+    }
+
+    #[test]
+    fn short_digest_keeps_short_or_unprefixed_values() {
+        assert_eq!(short_digest("sha256:abc123"), "abc123");
+        assert_eq!(short_digest("0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_digest("abc123"), "abc123");
+        assert_eq!(short_digest(""), "");
     }
 }

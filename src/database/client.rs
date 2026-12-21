@@ -1,4 +1,4 @@
-use crate::models::{UpdateStatus, Workload};
+use crate::models::{DigestStatus, UpdateStatus, Workload};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Error, Result, ToSql};
 
@@ -89,6 +89,11 @@ pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
             scan_exhausted: row.get(14)?,
             error: row.get(15).ok(),
             auto_upgrade: read_auto_upgrade(row),
+            running_digest: None,
+            registry_digest: None,
+            digest_status: DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
         })
     })?;
     if let Some(w) = workload.next() {
@@ -144,6 +149,11 @@ JOIN MaxLastScanned mls ON f.name = mls.name AND f.namespace = mls.namespace AND
             scan_exhausted: row.get(14)?,
             error: row.get(15).ok(),
             auto_upgrade: read_auto_upgrade(row),
+            running_digest: None,
+            registry_digest: None,
+            digest_status: DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
         })
     })?;
     let mut result = Vec::new();
@@ -288,6 +298,11 @@ mod tests {
             scan_exhausted: "False".to_string(),
             error: None,
             auto_upgrade: Some("minor".to_string()),
+            running_digest: None,
+            registry_digest: None,
+            digest_status: DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
         }
     }
 

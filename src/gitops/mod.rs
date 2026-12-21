@@ -394,6 +394,11 @@ spec:
             scan_exhausted: "False".to_string(),
             error: None,
             auto_upgrade: None,
+            running_digest: None,
+            registry_digest: None,
+            digest_status: crate::models::DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
         };
 
         edit_files(repo_path, &workload);
