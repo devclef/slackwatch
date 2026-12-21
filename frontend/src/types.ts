@@ -9,6 +9,10 @@ export interface Workload {
    scan_exhausted: string;
    error?: string;
    auto_upgrade?: string | null;
+   registry_digest?: string | null;
+   running_digest?: string | null;
+   digest_status?: 'Unknown' | 'Unchanged' | 'Changed';
+   digest_changed_at?: string | null;
 }
 
 export interface Settings {

@@ -62,6 +62,21 @@
     font-size: 0.85em;
 }
 
+.digest-changed {
+    display: inline-block;
+    color: #cc6600;
+    background-color: #fff3e0;
+    border: 1px solid #ff9800;
+    padding: 2px 8px;
+    border-radius: 4px;
+    margin-top: 6px;
+    font-size: 0.85em;
+}
+
+.workload-digest {
+    font-family: monospace;
+}
+
 .workload-update-single {
     display: flex;
     border: none;
