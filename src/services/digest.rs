@@ -248,11 +248,52 @@ pub async fn check_digest(
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_digest, DigestEvaluation, DigestPolicy, DigestRecord};
-    use crate::models::{DigestObservation, DigestStatus};
+    use super::{
+        check_digest, evaluate_digest, DigestCache, DigestEvaluation, DigestPolicy, DigestRecord,
+    };
+    use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
 
     const NOW: &str = "2026-12-21T12:34:56Z";
     const OBSERVED_AT: &str = "2026-12-20T01:02:03Z";
+
+    fn check_workload(digest_policy: Option<&str>, error: Option<&str>) -> Workload {
+        Workload {
+            name: "app".to_string(),
+            exclude_pattern: None,
+            git_ops_repo: None,
+            include_pattern: None,
+            update_available: UpdateStatus::NotAvailable,
+            git_directory: None,
+            image: "registry.invalid/example/app:1.0.0".to_string(),
+            last_scanned: NOW.to_string(),
+            namespace: "default".to_string(),
+            current_version: "1.0.0".to_string(),
+            latest_version: "1.0.0".to_string(),
+            scan_exhausted: "False".to_string(),
+            error: error.map(str::to_string),
+            auto_upgrade: None,
+            running_digest: Some("sha256:running".to_string()),
+            registry_digest: Some("sha256:stale".to_string()),
+            digest_status: DigestStatus::Changed,
+            digest_changed_at: Some(OBSERVED_AT.to_string()),
+            digest_policy: digest_policy.map(str::to_string),
+        }
+    }
+
+    /// A cached error makes an accidental lookup fail locally instead of
+    /// reaching a registry or the database.
+    fn guarded_cache(workload: &Workload) -> DigestCache {
+        DigestCache::from([(
+            workload.image.clone(),
+            Err("unexpected digest lookup in an early-return test".to_string()),
+        )])
+    }
+
+    fn assert_cleared_digest_fields(workload: &Workload) {
+        assert_eq!(workload.registry_digest, None);
+        assert_eq!(workload.digest_status, DigestStatus::Unknown);
+        assert_eq!(workload.digest_changed_at, None);
+    }
 
     #[test]
     fn policy_parses_known_values() {
@@ -414,5 +455,56 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn check_is_skipped_when_disabled() {
+        let mut workload = check_workload(Some("sometimes"), None);
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, false, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(workload.error, None);
+    }
+
+    #[tokio::test]
+    async fn check_is_skipped_when_policy_is_off() {
+        let mut workload = check_workload(Some("off"), Some("tag scan failed"));
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, true, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(workload.error.as_deref(), Some("tag scan failed"));
+    }
+
+    #[tokio::test]
+    async fn check_reports_invalid_policy_in_empty_error() {
+        let mut workload = check_workload(Some("sometimes"), None);
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, true, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(
+            workload.error.as_deref(),
+            Some("Invalid slackwatch.digest value 'sometimes': expected notify or off")
+        );
+    }
+
+    #[tokio::test]
+    async fn check_keeps_existing_error_on_invalid_policy() {
+        let mut workload = check_workload(Some("sometimes"), Some("tag scan failed"));
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, true, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(workload.error.as_deref(), Some("tag scan failed"));
     }
 }
