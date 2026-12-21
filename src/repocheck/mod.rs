@@ -227,6 +227,79 @@ async fn fetch_tags_page(
     }
 }
 
+/// One owned digest request, so the retry loop can be driven by a plain
+/// `FnMut` closure and unit-tested without a real registry.
+type DigestFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, OciDistributionError>> + Send + 'a>>;
+
+/// Run one digest request under the shared per-registry pace.
+///
+/// A rate-limited (429) request slows the shared per-registry [`Pace`] and
+/// is retried up to `MAX_RATE_LIMIT_RETRIES` times; a registry asking for a
+/// retry-after above `MAX_PACE` is given up on at once. A timed-out request
+/// is retried up to `MAX_TIMEOUT_RETRIES` times with exponential backoff,
+/// and any other failure is returned immediately.
+async fn digest_with_retries<F>(
+    registry: &str,
+    what: &str,
+    mut fetch: F,
+) -> Result<String, OciDistributionError>
+where
+    F: FnMut() -> DigestFuture<'static>,
+{
+    let mut rate_limited = 0usize;
+    let mut timeouts = 0usize;
+
+    loop {
+        let pace = with_pace(registry, |p| p.0);
+        if !pace.is_zero() {
+            tokio::time::sleep(pace).await;
+        }
+
+        match tokio::time::timeout(REQUEST_TIMEOUT, fetch()).await {
+            Ok(Ok(digest)) => {
+                with_pace(registry, Pace::on_success);
+                return Ok(digest);
+            }
+            Ok(Err(e)) if is_rate_limited(&e) => {
+                rate_limited += 1;
+                let hint = retry_after_hint(&e);
+                if rate_limited > MAX_RATE_LIMIT_RETRIES || hint.is_some_and(|h| h > MAX_PACE) {
+                    log::warn!(
+                        "Giving up on the digest of {what}: still rate limited by {registry} after {rate_limited} attempts ({e})"
+                    );
+                    return Err(e);
+                }
+                let pace = with_pace(registry, |p| {
+                    p.on_rate_limited(hint);
+                    p.0
+                });
+                log::info!(
+                    "Rate limited by {registry} fetching the digest of {what}; pacing requests at {pace:?} (retry {rate_limited}/{MAX_RATE_LIMIT_RETRIES})"
+                );
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                timeouts += 1;
+                let err = OciDistributionError::GenericError(Some(format!(
+                    "timed out after {REQUEST_TIMEOUT:?} fetching the digest of {what}"
+                )));
+                if timeouts > MAX_TIMEOUT_RETRIES {
+                    log::warn!(
+                        "Giving up on the digest of {what} after {timeouts} attempts: {err}"
+                    );
+                    return Err(err);
+                }
+                let delay = FIRST_TIMEOUT_DELAY * 2u32.pow(timeouts as u32 - 1);
+                log::warn!(
+                    "{err}. Retrying in {delay:?} (attempt {timeouts}/{MAX_TIMEOUT_RETRIES})"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 /// A single `tags/list` page, owned by the caller (no borrows of the
 /// request context), so pagination can be driven by plain `FnMut` closures
 /// and unit-tested without a real registry.
@@ -334,6 +407,65 @@ where
     }
 
     Ok((all_tags, exhausted))
+}
+
+/// Run the digest lookup for `image`, asking `fetch` for the registry
+/// request.
+///
+/// `fetch` receives the tag-only reference the digest is asked for, so a
+/// reference with both a tag and a digest is looked up by its tag rather
+/// than by the pinned digest. Taking the request as a parameter keeps the
+/// lookup testable without a real registry.
+async fn lookup_digest<F>(image: &str, mut fetch: F) -> Result<Option<String>, String>
+where
+    F: FnMut(&Reference) -> DigestFuture<'static>,
+{
+    let reference = Reference::try_from(image).map_err(|e| e.to_string())?;
+    let Some(tag) = reference.tag() else {
+        return Ok(None);
+    };
+    let tag_reference = Reference::with_tag(
+        reference.registry().to_owned(),
+        reference.repository().to_owned(),
+        tag.to_owned(),
+    );
+    let registry = tag_reference.registry().to_owned();
+    log::info!("Fetching digest for image: {:?}", tag_reference.tag());
+
+    let attempt = || fetch(&tag_reference);
+    let digest = digest_with_retries(&registry, image, attempt)
+        .await
+        .map_err(|e| describe_fetch_error(image, &e))?;
+    let digest = digest.trim();
+    if digest.is_empty() {
+        return Err(format!("registry returned no digest for {image}"));
+    }
+    Ok(Some(digest.to_owned()))
+}
+
+/// The digest the registry serves for `image`'s tag, or `None` when the
+/// image has no tag to look up.
+///
+/// A reference with both a tag and a digest is looked up by its tag, so the
+/// result is the digest the tag currently resolves to rather than the
+/// pinned one. Only the manifest digest is requested; no layers are
+/// downloaded.
+pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String> {
+    let client = Client::new(ClientConfig::default());
+
+    // The closure clones the (cheap, reference-counted) client per attempt
+    // so the boxed future owns everything it needs.
+    let fetch = |reference: &Reference| -> DigestFuture<'static> {
+        let client = client.clone();
+        let reference = reference.clone();
+        Box::pin(async move {
+            client
+                .fetch_manifest_digest(&reference, &RegistryAuth::Anonymous)
+                .await
+        })
+    };
+
+    lookup_digest(image, fetch).await
 }
 
 /// Identify the repository an image's tags are listed from
@@ -643,5 +775,210 @@ mod tests {
             message: "boom".to_string(),
         };
         assert_eq!(describe_fetch_error("foo", &err), err.to_string());
+    }
+
+    /// A digest answer served by a fake registry, so the lookup can be
+    /// exercised without any network access.
+    fn digest_answer(digest: &'static str) -> impl FnMut(&Reference) -> DigestFuture<'static> {
+        move |_reference| Box::pin(async move { Ok(digest.to_owned()) })
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_returns_digest_on_success() {
+        let digest = lookup_digest(
+            "digest-test-1.invalid/team/app:1.2.3",
+            digest_answer("sha256:0123456789abcdef"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(digest.as_deref(), Some("sha256:0123456789abcdef"));
+    }
+
+    #[tokio::test]
+    async fn digest_only_reference_has_no_tag_to_look_up() {
+        // Nothing can move under a pinned digest, so no request is made.
+        let fetch = |_reference: &Reference| -> DigestFuture<'static> {
+            panic!("a digest-only reference must not be looked up")
+        };
+        let digest = lookup_digest(
+            "digest-only.invalid/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(digest, None);
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_rejects_malformed_references() {
+        assert_eq!(
+            get_digest_for_image("").await.unwrap_err(),
+            "repository name must have at least one component"
+        );
+        assert_eq!(
+            get_digest_for_image("definitely not a reference")
+                .await
+                .unwrap_err(),
+            "invalid reference format"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_rejects_an_empty_digest() {
+        let err = lookup_digest(
+            "digest-test-2.invalid/team/app:1.2.3",
+            digest_answer("   \n"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "registry returned no digest for digest-test-2.invalid/team/app:1.2.3"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_of_pinned_reference_uses_its_tag() {
+        let image = "digest-test-3.invalid/team/app:1.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut asked: Option<Reference> = None;
+        let fetch = |reference: &Reference| -> DigestFuture<'static> {
+            asked = Some(reference.clone());
+            Box::pin(async { Ok("sha256:fedcba9876543210".to_owned()) })
+        };
+        let digest = lookup_digest(image, fetch).await.unwrap();
+        assert_eq!(digest.as_deref(), Some("sha256:fedcba9876543210"));
+
+        // The pinned digest must not be what is asked for: only the tag.
+        let asked = asked.expect("the lookup should ask the registry");
+        assert_eq!(asked.registry(), "digest-test-3.invalid");
+        assert_eq!(asked.repository(), "team/app");
+        assert_eq!(asked.tag(), Some("1.2.3"));
+        assert_eq!(asked.digest(), None);
+    }
+
+    /// `oci-distribution` builds its reference parser lazily, so the first
+    /// `Reference::try_from` in a process takes about a second. Warm it up
+    /// before timing anything so the assertions measure the pacing logic,
+    /// not the one-time parser setup.
+    fn warm_reference_parser() {
+        let _ = Reference::try_from("warm-up.invalid/team/app:1.0.0");
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_retries_once_after_rate_limit() {
+        warm_reference_parser();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let image = "digest-retry-rate-limit.invalid/team/app:1.2.3";
+        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+            let attempt = calls_in.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Err(rate_limit_error("retry-after: 1ms, allowed: 10/minute"))
+                } else {
+                    Ok("sha256:0123456789abcdef".to_owned())
+                }
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let digest = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_digest(image, fetch),
+        )
+        .await
+        .expect("the retry must not take longer than the pacing delay")
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(digest.as_deref(), Some("sha256:0123456789abcdef"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The 429 raises the shared per-registry pace to MIN_PACE, and the
+        // retry waits that long before asking again.
+        assert!(
+            elapsed >= MIN_PACE,
+            "retry was not paced: only {elapsed:?} elapsed"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "retry slept longer than the pacing delay: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_returns_other_errors_at_once() {
+        warm_reference_parser();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let image = "digest-retry-other-error.invalid/team/app:1.2.3";
+        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+            calls_in.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(OciDistributionError::ServerError {
+                    code: 500,
+                    url: "https://digest-retry-other-error.invalid/v2/team/app/manifests/1.2.3"
+                        .to_string(),
+                    message: "boom".to_string(),
+                })
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_digest(image, fetch),
+        )
+        .await
+        .expect("a non-429 failure must not be retried")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        // A non-429 failure is returned as-is: one request, no pacing delay.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a non-429 failure should be returned at once: {elapsed:?}"
+        );
+        let expected = OciDistributionError::ServerError {
+            code: 500,
+            url: "https://digest-retry-other-error.invalid/v2/team/app/manifests/1.2.3"
+                .to_string(),
+            message: "boom".to_string(),
+        };
+        assert_eq!(err, describe_fetch_error(image, &expected));
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_gives_up_on_long_retry_after() {
+        warm_reference_parser();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let image = "digest-retry-long-hint.invalid/team/app:1.2.3";
+        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+            calls_in.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(rate_limit_error("retry-after: 1h, allowed: 0/minute"))
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_digest(image, fetch),
+        )
+        .await
+        .expect("a retry-after above MAX_PACE must not be waited for")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        // A retry-after above MAX_PACE is not waited for: one request, no
+        // sleep, and the 429 is handed back.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a long retry-after should not be slept through: {elapsed:?}"
+        );
+        let expected = rate_limit_error("retry-after: 1h, allowed: 0/minute");
+        assert_eq!(err, describe_fetch_error(image, &expected));
     }
 }
