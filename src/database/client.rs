@@ -49,6 +49,19 @@ fn create_tables(conn: &Connection) -> Result<()> {
                    )",
         [],
     )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS digest_observations (
+                   id              INTEGER PRIMARY KEY,
+                   name            TEXT NOT NULL,
+                   namespace       TEXT NOT NULL,
+                   image           TEXT NOT NULL,
+                   digest          TEXT NOT NULL,
+                   previous_digest TEXT,
+                   running_digest  TEXT,
+                   observed_at     TEXT NOT NULL
+                   )",
+        [],
+    )?;
     Ok(())
 }
 
