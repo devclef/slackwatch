@@ -19,6 +19,7 @@ impl Default for System {
             run_at_startup: default_run_at_startup(),
             registry_max_pages: DEFAULT_REGISTRY_MAX_PAGES,
             auto_upgrade_enabled: default_auto_upgrade_enabled(),
+            digest_check_enabled: default_digest_check_enabled(),
         }
     }
 }
@@ -43,6 +44,9 @@ pub struct System {
     /// Global kill switch for annotation-driven auto-upgrades.
     #[serde(default = "default_auto_upgrade_enabled")]
     pub auto_upgrade_enabled: bool,
+    /// Master switch for the digest annotation policy and check.
+    #[serde(default = "default_digest_check_enabled")]
+    pub digest_check_enabled: bool,
 }
 
 fn default_schedule() -> String {
@@ -61,6 +65,10 @@ fn default_registry_max_pages() -> usize {
 }
 
 fn default_auto_upgrade_enabled() -> bool {
+    true
+}
+
+fn default_digest_check_enabled() -> bool {
     true
 }
 
@@ -300,5 +308,24 @@ mod tests {
         let settings = Settings::new().expect("Settings should load successfully");
         assert!(!settings.system.auto_upgrade_enabled);
         assert!(System::default().auto_upgrade_enabled);
+    }
+
+    #[test]
+    fn test_digest_check_enabled_defaults_and_overrides() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        clear_env();
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut file = File::create(&config_path).unwrap();
+        writeln!(file, "[system]\nschedule = \"0 0 * * * *\"").unwrap();
+        std::env::set_var("SLACKWATCH_CONFIG", config_path.to_str().unwrap());
+        let settings = Settings::new().expect("Settings should load successfully");
+        assert!(settings.system.digest_check_enabled);
+        assert!(System::default().digest_check_enabled);
+
+        let mut file = File::create(&config_path).unwrap();
+        writeln!(file, "[system]\ndigest_check_enabled = false").unwrap();
+        let settings = Settings::new().expect("Settings should load successfully");
+        assert!(!settings.system.digest_check_enabled);
     }
 }
