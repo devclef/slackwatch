@@ -1,6 +1,11 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 
-use crate::models::{DigestObservation, DigestStatus};
+use crate::database::client::{latest_digest_observation, record_digest_observation};
+use crate::models::{
+    DigestChange, DigestObservation, DigestStatus, RunningState, Workload,
+};
+use crate::repocheck::get_digest_for_image;
 
 /// Whether the digest check runs for a workload, set per workload via the
 /// `slackwatch.digest` annotation.
@@ -110,13 +115,185 @@ pub fn evaluate_digest(
     }
 }
 
+/// Registry digests looked up during one scan, keyed by image string, so an
+/// image shared by several workloads is looked up once.
+pub type DigestCache = HashMap<String, Result<Option<String>, String>>;
+
+/// Run the digest check for one scanned workload. Fills its digest fields
+/// and returns the change to notify, if this scan found a new one.
+pub async fn check_digest(
+    workload: &mut Workload,
+    enabled: bool,
+    cache: &mut DigestCache,
+) -> Option<DigestChange> {
+    // Every early return leaves these as they are outside a digest check.
+    workload.registry_digest = None;
+    workload.digest_status = DigestStatus::Unknown;
+    workload.digest_changed_at = None;
+
+    if !enabled {
+        return None;
+    }
+
+    match DigestPolicy::from_annotation(workload.digest_policy.as_deref()) {
+        Err(e) => {
+            log::warn!("Workload {}: {}", workload.name, e);
+            if workload.error.is_none() {
+                workload.error = Some(e);
+            }
+            return None;
+        }
+        Ok(DigestPolicy::Off) => return None,
+        Ok(DigestPolicy::Notify) => {}
+    }
+
+    let fetched = match cache.get(&workload.image) {
+        Some(hit) => hit.clone(),
+        None => {
+            let fetched = get_digest_for_image(&workload.image).await;
+            cache.insert(workload.image.clone(), fetched.clone());
+            fetched
+        }
+    };
+    let current = match fetched {
+        Ok(Some(digest)) => digest,
+        Ok(None) => return None,
+        Err(e) => {
+            log::warn!("Digest lookup for {}: {}", workload.name, e);
+            return None;
+        }
+    };
+
+    let last = match latest_digest_observation(&workload.name, &workload.namespace, &workload.image)
+    {
+        Ok(last) => last,
+        Err(e) => {
+            log::warn!(
+                "Could not read the latest digest observation for {}: {}",
+                workload.name, e
+            );
+            return None;
+        }
+    };
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let evaluation = evaluate_digest(
+        Some(&current),
+        workload.running_digest.as_deref(),
+        last.as_ref(),
+        &now,
+    );
+
+    workload.registry_digest = Some(current.clone());
+    workload.digest_status = evaluation.status;
+    workload.digest_changed_at = evaluation.changed_at;
+
+    let record = evaluation.record?;
+
+    match record {
+        DigestRecord::Baseline => {
+            let observation = DigestObservation {
+                digest: current,
+                previous_digest: None,
+                running_digest: workload.running_digest.clone(),
+                observed_at: now,
+            };
+            if let Err(e) = record_digest_observation(
+                &workload.name,
+                &workload.namespace,
+                &workload.image,
+                &observation,
+            ) {
+                log::warn!(
+                    "Could not record the digest baseline for {}: {}",
+                    workload.name, e
+                );
+            }
+            None
+        }
+        DigestRecord::Change { previous } => {
+            let running = match workload.running_digest.as_deref() {
+                Some(digest) if digest == current => RunningState::OnNewBuild,
+                Some(digest) if digest == previous => RunningState::OnOldBuild,
+                _ => RunningState::Unknown,
+            };
+            let observation = DigestObservation {
+                digest: current.clone(),
+                previous_digest: Some(previous.clone()),
+                running_digest: workload.running_digest.clone(),
+                observed_at: now,
+            };
+            if let Err(e) = record_digest_observation(
+                &workload.name,
+                &workload.namespace,
+                &workload.image,
+                &observation,
+            ) {
+                log::warn!(
+                    "Could not record the digest change for {}: {}",
+                    workload.name, e
+                );
+            }
+            Some(DigestChange {
+                name: workload.name.clone(),
+                namespace: workload.namespace.clone(),
+                image: workload.image.clone(),
+                previous,
+                current,
+                running,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_digest, DigestEvaluation, DigestPolicy, DigestRecord};
-    use crate::models::{DigestObservation, DigestStatus};
+    use super::{
+        check_digest, evaluate_digest, DigestCache, DigestEvaluation, DigestPolicy, DigestRecord,
+    };
+    use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
 
     const NOW: &str = "2026-12-21T12:34:56Z";
     const OBSERVED_AT: &str = "2026-12-20T01:02:03Z";
+
+    fn check_workload(digest_policy: Option<&str>, error: Option<&str>) -> Workload {
+        Workload {
+            name: "app".to_string(),
+            exclude_pattern: None,
+            git_ops_repo: None,
+            include_pattern: None,
+            update_available: UpdateStatus::NotAvailable,
+            git_directory: None,
+            image: "registry.invalid/example/app:1.0.0".to_string(),
+            last_scanned: NOW.to_string(),
+            namespace: "default".to_string(),
+            current_version: "1.0.0".to_string(),
+            latest_version: "1.0.0".to_string(),
+            scan_exhausted: "False".to_string(),
+            error: error.map(str::to_string),
+            auto_upgrade: None,
+            running_digest: Some("sha256:running".to_string()),
+            registry_digest: Some("sha256:stale".to_string()),
+            digest_status: DigestStatus::Changed,
+            digest_changed_at: Some(OBSERVED_AT.to_string()),
+            digest_policy: digest_policy.map(str::to_string),
+        }
+    }
+
+    /// A cached error makes an accidental lookup fail locally instead of
+    /// reaching a registry or the database.
+    fn guarded_cache(workload: &Workload) -> DigestCache {
+        DigestCache::from([(
+            workload.image.clone(),
+            Err("unexpected digest lookup in an early-return test".to_string()),
+        )])
+    }
+
+    fn assert_cleared_digest_fields(workload: &Workload) {
+        assert_eq!(workload.registry_digest, None);
+        assert_eq!(workload.digest_status, DigestStatus::Unknown);
+        assert_eq!(workload.digest_changed_at, None);
+    }
 
     #[test]
     fn policy_parses_known_values() {
@@ -278,5 +455,56 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn check_is_skipped_when_disabled() {
+        let mut workload = check_workload(Some("sometimes"), None);
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, false, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(workload.error, None);
+    }
+
+    #[tokio::test]
+    async fn check_is_skipped_when_policy_is_off() {
+        let mut workload = check_workload(Some("off"), Some("tag scan failed"));
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, true, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(workload.error.as_deref(), Some("tag scan failed"));
+    }
+
+    #[tokio::test]
+    async fn check_reports_invalid_policy_in_empty_error() {
+        let mut workload = check_workload(Some("sometimes"), None);
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, true, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(
+            workload.error.as_deref(),
+            Some("Invalid slackwatch.digest value 'sometimes': expected notify or off")
+        );
+    }
+
+    #[tokio::test]
+    async fn check_keeps_existing_error_on_invalid_policy() {
+        let mut workload = check_workload(Some("sometimes"), Some("tag scan failed"));
+        let mut cache = guarded_cache(&workload);
+
+        let change = check_digest(&mut workload, true, &mut cache).await;
+
+        assert!(change.is_none());
+        assert_cleared_digest_fields(&workload);
+        assert_eq!(workload.error.as_deref(), Some("tag scan failed"));
     }
 }

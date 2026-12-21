@@ -1,12 +1,14 @@
+use crate::config::Settings;
 use crate::database;
 use crate::database::client::get_latest_scan_id;
 use crate::kubernetes::client::{find_enabled_workloads, find_specific_workload};
-use crate::models::{UpdateStatus, Workload};
-use crate::notifications::ntfy::send_batch_notification;
+use crate::models::{DigestChange, UpdateStatus, Workload};
+use crate::notifications::ntfy::{send_batch_notification, send_digest_notification};
 use crate::repocheck::{get_tags_for_image, repository_key};
 use crate::services::auto_upgrade::{
     apply_auto_upgrade, select_auto_upgrade_target, AutoUpgradeOutcome, AutoUpgradePolicy,
 };
+use crate::services::digest::{check_digest, DigestCache};
 use regex::Regex;
 use std::collections::HashMap;
 use semver::Version;
@@ -20,12 +22,18 @@ pub async fn update_single_workload(current_workload: Workload, max_pages: usize
     .map_err(|e| e.to_string())?;
     log::info!("Found workload: {:?}", workload);
     let scan_id = get_latest_scan_id().unwrap_or(0) + 1;
+    let enabled = digest_check_enabled();
+    let mut digest_cache = DigestCache::new();
     // Fetch tags once: scan_workload does the full fetch and comparison.
     // (Previously the tags were fetched a second time here via
     // find_latest_tag_for_image, which doubled registry rate-limit usage.)
-    let result = scan_or_error(&workload, max_pages).await;
+    let mut result = scan_or_error(&workload, max_pages).await;
+    let mut digest_changes = Vec::new();
+    if let Some(change) = check_digest(&mut result.workload, enabled, &mut digest_cache).await {
+        digest_changes.push(change);
+    }
     store_scan(&result.workload, scan_id)?;
-    finish_scan(vec![result]).await;
+    finish_scan(vec![result], digest_changes).await;
     Ok(())
 }
 
@@ -35,18 +43,41 @@ pub async fn fetch_and_update_all_watched(max_pages: usize) -> Result<(), String
 
     let scan_id = get_latest_scan_id().unwrap_or(0) + 1;
     let mut results: Vec<ScanResult> = Vec::new();
+    let mut digest_changes: Vec<DigestChange> = Vec::new();
 
     let mut tag_cache = TagCache::new();
+    let enabled = digest_check_enabled();
+    let mut digest_cache = DigestCache::new();
 
     for workload in workloads {
         let scanned = scan_workload_cached(&workload, max_pages, &mut tag_cache).await;
-        let result = result_or_error(&workload, scanned);
+        let mut result = result_or_error(&workload, scanned);
+        if let Some(change) =
+            check_digest(&mut result.workload, enabled, &mut digest_cache).await
+        {
+            digest_changes.push(change);
+        }
         store_scan(&result.workload, scan_id)?;
         results.push(result);
     }
 
-    finish_scan(results).await;
+    finish_scan(results, digest_changes).await;
     Ok(())
+}
+
+/// Load the global digest-check switch, falling back to the built-in
+/// default so a broken config file never blocks a scan.
+fn digest_check_enabled() -> bool {
+    match Settings::new() {
+        Ok(settings) => settings.system.digest_check_enabled,
+        Err(e) => {
+            log::warn!(
+                "Failed to load settings; using default digest_check_enabled: {}",
+                e
+            );
+            true
+        }
+    }
 }
 
 /// Outcome of scanning one workload against its registry.
@@ -110,7 +141,7 @@ fn store_scan(workload: &Workload, scan_id: i32) -> Result<(), String> {
 /// of the notification (the commit notification already covers it); one
 /// auto-upgraded to an older-than-latest version stays in, so the user can
 /// still take the bigger jump manually.
-async fn finish_scan(results: Vec<ScanResult>) {
+async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>) {
     let mut updates_available: Vec<Workload> = Vec::new();
 
     for result in results {
@@ -135,6 +166,12 @@ async fn finish_scan(results: Vec<ScanResult>) {
         send_batch_notification(&updates_available)
             .await
             .unwrap_or_else(|e| log::error!("Error sending batch notification: {}", e));
+    }
+
+    if !digest_changes.is_empty() {
+        send_digest_notification(&digest_changes)
+            .await
+            .unwrap_or_else(|e| log::error!("Error sending digest notification: {}", e));
     }
 }
 
