@@ -1,7 +1,7 @@
 use futures::SinkExt;
 use url::Url;
 use crate::config::{Ntfy, Settings};
-use crate::models::Workload;
+use crate::models::{short_digest, DigestChange, RunningState, Workload};
 use ntfy::payload::{Action, ActionType};
 use ntfy::{dispatcher, Auth, Dispatcher, Payload, Priority};
 use ntfy::error::Error as NtfyError;
@@ -12,6 +12,10 @@ use ntfy::error::Error as NtfyError;
 /// with HTTP 400 ("invalid request: actions invalid"), so the whole batch
 /// notification is lost. See https://docs.ntfy.sh/publish/#action-buttons
 const NTFY_MAX_ACTIONS: usize = 3;
+
+/// Changes listed in one digest message. No action buttons are attached, so
+/// the limit is the message size, not `NTFY_MAX_ACTIONS`.
+const DIGEST_CHANGES_PER_MESSAGE: usize = 10;
 
 pub async fn notify_commit(workload: &Workload) -> Result<(), NtfyError> {
     match load_settings() {
@@ -169,6 +173,97 @@ fn build_batch_payloads(
         .collect()
 }
 
+/// Split a list of digest changes into one ntfy payload per
+/// [`DIGEST_CHANGES_PER_MESSAGE`] changes. No action buttons are attached.
+fn build_digest_payloads(changes: &[DigestChange], topic: &str) -> Vec<Payload> {
+    let chunks: Vec<&[DigestChange]> = changes.chunks(DIGEST_CHANGES_PER_MESSAGE).collect();
+    let total = chunks.len();
+
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let part = i + 1;
+            let title = if total > 1 {
+                format!("SlackWatch: image rebuilt ({}/{})", part, total)
+            } else {
+                "SlackWatch: image rebuilt".to_string()
+            };
+
+            let mut message = "**Image changed under the same tag**\n\n".to_string();
+            for change in *chunk {
+                let suffix = match change.running {
+                    RunningState::OnOldBuild => " — pods still run the old build",
+                    RunningState::OnNewBuild => " — pods already run the new build",
+                    RunningState::Unknown => "",
+                };
+                message.push_str(&format!(
+                    "- **{}** (`{}`): `{}` → `{}`{}\n",
+                    change.name,
+                    change.image,
+                    short_digest(&change.previous),
+                    short_digest(&change.current),
+                    suffix
+                ));
+            }
+            message.push_str(
+                "\nA restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy.",
+            );
+
+            Payload::new(topic)
+                .message(message)
+                .title(&title)
+                .tags(["Digest"])
+                .priority(Priority::Low)
+                .markdown(true)
+        })
+        .collect()
+}
+
+pub async fn send_digest_notification(changes: &[DigestChange]) -> Result<(), NtfyError> {
+    if changes.is_empty() {
+        log::info!("No digest changes to report");
+        return Ok(());
+    }
+
+    match load_settings() {
+        Ok(settings) => {
+            let url = settings.url.clone();
+            let topic = settings.topic.clone();
+            let token = settings.token.clone();
+
+            let dispatcher = dispatcher::builder(&url)
+                .credentials(Auth::credentials("", &token))
+                .build_blocking()?;
+
+            let payloads = build_digest_payloads(changes, &topic);
+
+            for (i, payload) in payloads.iter().enumerate() {
+                let part = i + 1;
+                match dispatcher.send(payload) {
+                    Ok(_) => log::info!(
+                        "Digest notification {}/{} sent successfully.",
+                        part,
+                        payloads.len()
+                    ),
+                    Err(e) => log::error!(
+                        "Failed to send digest notification {}/{}: {}",
+                        part,
+                        payloads.len(),
+                        e
+                    ),
+                }
+            }
+
+            Ok(())
+        }
+        Err(e) => {
+            log::info!("Failed to load settings: {}", e);
+            Ok(())
+        }
+    }
+}
+
 fn load_settings() -> Result<Ntfy, String> {
     let settings = Settings::new().unwrap_or_else(|err| {
         log::error!("Failed to load settings: {}", err);
@@ -257,6 +352,23 @@ mod tests {
         payload.actions.as_ref().map(|a| a.len()).unwrap_or(0)
     }
 
+    fn digest_change(
+        name: &str,
+        image: &str,
+        previous: &str,
+        current: &str,
+        running: RunningState,
+    ) -> DigestChange {
+        DigestChange {
+            name: name.to_string(),
+            namespace: "default".to_string(),
+            image: image.to_string(),
+            previous: previous.to_string(),
+            current: current.to_string(),
+            running,
+        }
+    }
+
     #[test]
     fn test_build_batch_payloads_single_chunk() {
         let workloads: Vec<Workload> = (0..3).map(|i| test_workload(&format!("wl{}", i))).collect();
@@ -310,6 +422,166 @@ mod tests {
         assert!(url.contains("latest_version=1.1.0"));
         assert!(url.contains("token=secret-token"));
         assert_eq!(actions[0].label, "Upgrade");
+    }
+
+    #[test]
+    fn digest_payload_lists_each_change_with_short_digests() {
+        let changes = vec![
+            digest_change(
+                "api",
+                "ghcr.io/acme/api",
+                "sha256:0123456789abcdef",
+                "sha256:fedcba9876543210",
+                RunningState::Unknown,
+            ),
+            digest_change(
+                "web",
+                "ghcr.io/acme/web",
+                "sha256:aaaaaaaaaaaa1111",
+                "sha256:bbbbbbbbbbbb2222",
+                RunningState::Unknown,
+            ),
+        ];
+
+        let payloads = build_digest_payloads(&changes, "topic");
+
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("SlackWatch: image rebuilt")
+        );
+        let expected = concat!(
+            "**Image changed under the same tag**\n\n",
+            "- **api** (`ghcr.io/acme/api`): `0123456789ab` → `fedcba987654`\n",
+            "- **web** (`ghcr.io/acme/web`): `aaaaaaaaaaaa` → `bbbbbbbbbbbb`\n",
+            "\n",
+            "A restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy.",
+        );
+        assert_eq!(payloads[0].message.as_str(), expected);
+        assert!(!payloads[0].message.contains("sha256:"));
+    }
+
+    #[test]
+    fn digest_payload_running_state_suffixes() {
+        let changes = vec![
+            digest_change(
+                "old-build",
+                "ghcr.io/acme/old",
+                "sha256:1111111111111111",
+                "sha256:2222222222222222",
+                RunningState::OnOldBuild,
+            ),
+            digest_change(
+                "new-build",
+                "ghcr.io/acme/new",
+                "sha256:3333333333333333",
+                "sha256:4444444444444444",
+                RunningState::OnNewBuild,
+            ),
+            digest_change(
+                "unknown-build",
+                "ghcr.io/acme/unknown",
+                "sha256:5555555555555555",
+                "sha256:6666666666666666",
+                RunningState::Unknown,
+            ),
+        ];
+
+        let payloads = build_digest_payloads(&changes, "topic");
+        assert_eq!(payloads.len(), 1);
+
+        let lines: Vec<&str> = payloads[0]
+            .message
+            .lines()
+            .filter(|line| line.starts_with("- **"))
+            .collect();
+
+        assert_eq!(
+            lines,
+            vec![
+                "- **old-build** (`ghcr.io/acme/old`): `111111111111` → `222222222222` — pods still run the old build",
+                "- **new-build** (`ghcr.io/acme/new`): `333333333333` → `444444444444` — pods already run the new build",
+                "- **unknown-build** (`ghcr.io/acme/unknown`): `555555555555` → `666666666666`",
+            ]
+        );
+    }
+
+    #[test]
+    fn digest_payloads_chunk_at_ten() {
+        let changes: Vec<DigestChange> = (0..21)
+            .map(|i| {
+                digest_change(
+                    &format!("wl{}", i),
+                    "ghcr.io/acme/app",
+                    "sha256:0000000000000000",
+                    "sha256:1111111111111111",
+                    RunningState::Unknown,
+                )
+            })
+            .collect();
+
+        let payloads = build_digest_payloads(&changes, "topic");
+
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("SlackWatch: image rebuilt (1/3)")
+        );
+        assert_eq!(
+            payloads[1].title.as_deref(),
+            Some("SlackWatch: image rebuilt (2/3)")
+        );
+        assert_eq!(
+            payloads[2].title.as_deref(),
+            Some("SlackWatch: image rebuilt (3/3)")
+        );
+        let counts: Vec<usize> = payloads
+            .iter()
+            .map(|payload| {
+                payload
+                    .message
+                    .lines()
+                    .filter(|line| line.starts_with("- **"))
+                    .count()
+            })
+            .collect();
+        assert_eq!(counts, vec![10, 10, 1]);
+
+        for (chunk_index, payload) in payloads.iter().enumerate() {
+            for change_index in 0..changes.len() {
+                let line_prefix = format!("- **wl{}** (`ghcr.io/acme/app`)", change_index);
+                assert_eq!(
+                    payload.message.contains(&line_prefix),
+                    change_index / DIGEST_CHANGES_PER_MESSAGE == chunk_index,
+                    "wl{} should be in chunk {}",
+                    change_index,
+                    chunk_index + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn digest_payload_has_low_priority_and_no_actions() {
+        let changes = vec![digest_change(
+            "api",
+            "ghcr.io/acme/api",
+            "sha256:0123456789abcdef",
+            "sha256:fedcba9876543210",
+            RunningState::OnOldBuild,
+        )];
+
+        let payloads = build_digest_payloads(&changes, "topic");
+
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("SlackWatch: image rebuilt")
+        );
+        assert_eq!(payloads[0].priority, Priority::Low);
+        assert!(payloads[0].markdown);
+        assert_eq!(payloads[0].tags, Some(vec!["Digest".to_string()]));
+        assert_eq!(action_count(&payloads[0]), 0);
     }
 
     #[test]
