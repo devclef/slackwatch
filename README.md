@@ -18,6 +18,7 @@ SlackWatch is a Kubernetes tool designed to streamline the process of keeping yo
 ### Features
 
 * **Image Version Monitoring:** Detects new container image versions (using semver tags) and sends notifications.
+* **Same-Tag Rebuild Detection:** Detects when an image is rebuilt under the same tag (a changed registry digest) and sends a notification.
 * **Scheduled Updates:** Runs checks on a configurable schedule.
 * **Registry Authentication:** Integrates with standard container registry authentication.
 * **GitOps Integration:** Triggers automated upgrades by committing new tags to your GitOps repository.
