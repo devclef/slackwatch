@@ -361,6 +361,108 @@ mod tests {
     }
 
     #[test]
+    fn migrates_schema_and_reads_digest_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Schema as created before the digest columns were added.
+        conn.execute(
+            "CREATE TABLE workloads (
+                   id INTEGER PRIMARY KEY, name TEXT NOT NULL, image TEXT NOT NULL,
+                   namespace TEXT NOT NULL, git_ops_repo TEXT, include_pattern TEXT,
+                   exclude_pattern TEXT, update_available TEXT, current_version TEXT NOT NULL,
+                   latest_version TEXT NOT NULL, last_scanned TEXT NOT NULL, scan_id INTEGER,
+                   scan_type TEXT, git_directory TEXT, scan_exhausted TEXT, regex_error TEXT,
+                   auto_upgrade TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workloads (name, image, namespace, update_available, current_version,
+                   latest_version, last_scanned, scan_id, scan_type, scan_exhausted, regex_error)
+                   VALUES ('old', 'img', 'default', 'NotAvailable', '1.0.0', '', 'now', 1,
+                           'old', 'False', '')",
+            [],
+        )
+        .unwrap();
+
+        create_tables(&conn).unwrap();
+        // Idempotent on an already-migrated database.
+        create_tables(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO workloads (name, image, namespace, update_available, current_version,
+                   latest_version, last_scanned, scan_id, scan_type, scan_exhausted, regex_error,
+                   running_digest, registry_digest, digest_status, digest_changed_at)
+                   VALUES ('empty', 'img', 'default', 'NotAvailable', '1.0.0', '', 'now', 2,
+                           'empty', 'False', '', '', '', '', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workloads (name, image, namespace, update_available, current_version,
+                   latest_version, last_scanned, scan_id, scan_type, scan_exhausted, regex_error,
+                   running_digest, registry_digest, digest_status, digest_changed_at)
+                   VALUES ('invalid', 'img', 'default', 'NotAvailable', '1.0.0', '', 'now', 3,
+                           'invalid', 'False', '', 'sha256:running', 'sha256:registry',
+                           'not-a-status', '2026-10-25T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let old = return_workload_with(&conn, "old", "default").unwrap();
+        assert_eq!(old.running_digest, None);
+        assert_eq!(old.registry_digest, None);
+        assert_eq!(old.digest_status, DigestStatus::Unknown);
+        assert_eq!(old.digest_changed_at, None);
+        assert_eq!(old.digest_policy, None);
+
+        let empty = return_workload_with(&conn, "empty", "default").unwrap();
+        assert_eq!(empty.running_digest, None);
+        assert_eq!(empty.registry_digest, None);
+        assert_eq!(empty.digest_status, DigestStatus::Unknown);
+        assert_eq!(empty.digest_changed_at, None);
+
+        let invalid = return_workload_with(&conn, "invalid", "default").unwrap();
+        assert_eq!(invalid.running_digest.as_deref(), Some("sha256:running"));
+        assert_eq!(invalid.registry_digest.as_deref(), Some("sha256:registry"));
+        assert_eq!(invalid.digest_status, DigestStatus::Unknown);
+        assert_eq!(
+            invalid.digest_changed_at.as_deref(),
+            Some("2026-10-25T00:00:00Z")
+        );
+        assert_eq!(invalid.digest_policy, None);
+    }
+
+    #[test]
+    fn digest_columns_round_trip_through_insert() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+
+        let mut workload = workload();
+        workload.running_digest = Some("sha256:running".to_string());
+        workload.registry_digest = Some("sha256:registry".to_string());
+        workload.digest_status = DigestStatus::Changed;
+        workload.digest_changed_at = Some("2026-10-25T00:00:00Z".to_string());
+        workload.digest_policy = Some("all".to_string());
+
+        insert_workload_with(&conn, &workload, 42).unwrap();
+
+        let stored = return_workload_with(&conn, "app", "default").unwrap();
+        assert_eq!(stored.running_digest, workload.running_digest);
+        assert_eq!(stored.registry_digest, workload.registry_digest);
+        assert_eq!(stored.digest_status, DigestStatus::Changed);
+        assert_eq!(stored.digest_changed_at, workload.digest_changed_at);
+        assert_eq!(stored.digest_policy, None);
+
+        let all = return_all_workloads_with(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].running_digest, workload.running_digest);
+        assert_eq!(all[0].registry_digest, workload.registry_digest);
+        assert_eq!(all[0].digest_status, DigestStatus::Changed);
+        assert_eq!(all[0].digest_changed_at, workload.digest_changed_at);
+        assert_eq!(all[0].digest_policy, None);
+    }
+
+    #[test]
     fn only_successful_auto_upgrades_are_deduplicated() {
         let conn = Connection::open_in_memory().unwrap();
         create_tables(&conn).unwrap();
