@@ -2,6 +2,7 @@
 use crate::models::{DigestStatus, UpdateStatus, Workload};
 use futures::future::join_all;
 use k8s_openapi::api::core::v1::Pod;
+use oci_distribution::Reference;
 use kube::{
     api::{Api, ListParams},
     Client as KubeClient, Error as KubeError, ResourceExt,
@@ -26,6 +27,40 @@ impl Client {
     }
 }
 
+/// The tag of an image reference; `latest` when it has none.
+fn image_tag(image: &str) -> String {
+    match Reference::try_from(image) {
+        Ok(reference) => reference.tag().unwrap_or("latest").to_string(),
+        Err(_) => {
+            // Only the last path segment can hold a tag, so a registry port is not one.
+            let last = image.rsplit('/').next().unwrap_or(image);
+            let last = last.split('@').next().unwrap_or(last);
+            last.split(':').nth(1).unwrap_or("latest").to_string()
+        }
+    }
+}
+
+/// The `sha256:<hex>` after `@` in an `imageID`.
+fn digest_in_image_id(image_id: &str) -> Option<String> {
+    let (_, hex) = image_id.rsplit_once("@sha256:")?;
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("sha256:{hex}"))
+    } else {
+        None
+    }
+}
+
+/// The digest the named container of `pod` runs, when the runtime reports one.
+fn running_digest_of(pod: &Pod, container: &str) -> Option<String> {
+    pod.status
+        .as_ref()?
+        .container_statuses
+        .as_ref()?
+        .iter()
+        .find(|status| status.name == container)
+        .and_then(|status| digest_in_image_id(&status.image_id))
+}
+
 async fn create_workload_from_pod(pod: Pod) -> Option<Workload> {
     let annotations = pod.metadata.annotations.as_ref()?;
     if annotations.get("slackwatch.enable") != Some(&"true".to_string()) {
@@ -37,8 +72,8 @@ async fn create_workload_from_pod(pod: Pod) -> Option<Workload> {
     let container = spec.containers.first()?;
     let name = container.name.clone();
     let image = container.image.clone().unwrap_or_default();
-    let image_parts: Vec<&str> = image.split(':').collect();
-    let current_version = image_parts.get(1).unwrap_or(&"latest").to_string();
+    let current_version = image_tag(&image);
+    let running_digest = running_digest_of(&pod, &name);
 
 Some(Workload {
          name,
@@ -55,11 +90,11 @@ Some(Workload {
          scan_exhausted: "False".to_string(),
          error: None,
          auto_upgrade: annotations.get("slackwatch.autoupgrade").cloned(),
-         running_digest: None,
+         running_digest,
          registry_digest: None,
          digest_status: DigestStatus::Unknown,
          digest_changed_at: None,
-         digest_policy: None,
+         digest_policy: annotations.get("slackwatch.digest").cloned(),
      })
  }
 
@@ -102,4 +137,120 @@ pub async fn find_enabled_workloads() -> Result<Vec<Workload>, KubeError> {
         .collect();
 
     Ok(workloads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Builds a pod with the given containers `(name, image, imageID)`.
+    /// `with_status` false leaves `status` out entirely.
+    fn pod(
+        annotations: serde_json::Value,
+        containers: &[(&str, &str, &str)],
+        with_status: bool,
+    ) -> Pod {
+        let specs: Vec<_> = containers
+            .iter()
+            .map(|(n, i, _)| json!({ "name": n, "image": i }))
+            .collect();
+        let statuses: Vec<_> = containers
+            .iter()
+            .map(|(n, i, id)| {
+                json!({ "name": n, "image": i, "imageID": id, "ready": true, "restartCount": 0 })
+            })
+            .collect();
+        let mut value = json!({
+            "metadata": { "name": "p", "namespace": "ns", "annotations": annotations },
+            "spec": { "containers": specs },
+        });
+        if with_status {
+            value["status"] = json!({ "containerStatuses": statuses });
+        }
+        serde_json::from_value(value).expect("valid pod")
+    }
+
+    #[test]
+    fn image_tag_handles_ports_digests_and_missing_tags() {
+        assert_eq!(image_tag("nginx:1.25.3"), "1.25.3");
+        assert_eq!(image_tag("ghcr.io/org/app:v2.0.0"), "v2.0.0");
+        assert_eq!(image_tag("registry.local:5000/app:1.2.3"), "1.2.3");
+        assert_eq!(
+            image_tag(&format!("ghcr.io/org/app:1.2.3@sha256:{HEX_A}")),
+            "1.2.3"
+        );
+        assert_eq!(
+            image_tag(&format!("ghcr.io/org/app@sha256:{HEX_A}")),
+            "latest"
+        );
+        assert_eq!(image_tag("nginx"), "latest");
+    }
+
+    #[test]
+    fn digest_in_image_id_accepts_only_repo_digests() {
+        let want = Some(format!("sha256:{HEX_A}"));
+        assert_eq!(
+            digest_in_image_id(&format!("ghcr.io/org/app@sha256:{HEX_A}")),
+            want
+        );
+        assert_eq!(
+            digest_in_image_id(&format!("docker-pullable://nginx@sha256:{HEX_A}")),
+            want
+        );
+        assert_eq!(digest_in_image_id(&format!("docker://sha256:{HEX_A}")), None);
+        assert_eq!(digest_in_image_id(&format!("sha256:{HEX_A}")), None);
+        assert_eq!(digest_in_image_id(""), None);
+        assert_eq!(digest_in_image_id("repo@sha256:abc"), None);
+    }
+
+    #[test]
+    fn running_digest_of_matches_container_by_name() {
+        let first = format!("reg/one@sha256:{HEX_A}");
+        let second = format!("reg/two@sha256:{HEX_B}");
+        let p = pod(
+            json!({}),
+            &[("one", "reg/one:1", &first), ("two", "reg/two:2", &second)],
+            true,
+        );
+        assert_eq!(running_digest_of(&p, "one"), Some(format!("sha256:{HEX_A}")));
+        assert_eq!(running_digest_of(&p, "two"), Some(format!("sha256:{HEX_B}")));
+        assert_eq!(running_digest_of(&p, "three"), None);
+    }
+
+    #[test]
+    fn running_digest_of_is_none_without_status() {
+        let id = format!("reg/one@sha256:{HEX_A}");
+        let p = pod(json!({}), &[("one", "reg/one:1", &id)], false);
+        assert_eq!(running_digest_of(&p, "one"), None);
+    }
+
+    #[tokio::test]
+    async fn workload_without_annotation_or_status_has_no_digest_fields() {
+        let p = pod(
+            json!({ "slackwatch.enable": "true" }),
+            &[("app", "reg/app:1.0.0", "")],
+            false,
+        );
+        let w = create_workload_from_pod(p).await.expect("workload");
+        assert_eq!(w.current_version, "1.0.0");
+        assert_eq!(w.running_digest, None);
+        assert_eq!(w.digest_policy, None);
+    }
+
+    #[tokio::test]
+    async fn workload_carries_running_digest_and_policy() {
+        let id = format!("reg/app@sha256:{HEX_B}");
+        let p = pod(
+            json!({ "slackwatch.enable": "true", "slackwatch.digest": "notify" }),
+            &[("app", "reg/app:1.0.0", &id)],
+            true,
+        );
+        let w = create_workload_from_pod(p).await.expect("workload");
+        assert_eq!(w.running_digest, Some(format!("sha256:{HEX_B}")));
+        assert_eq!(w.digest_policy.as_deref(), Some("notify"));
+    }
 }
