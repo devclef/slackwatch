@@ -1,7 +1,7 @@
 use futures::SinkExt;
 use url::Url;
 use crate::config::{Ntfy, Settings};
-use crate::models::Workload;
+use crate::models::{short_digest, DigestChange, RunningState, Workload};
 use ntfy::payload::{Action, ActionType};
 use ntfy::{dispatcher, Auth, Dispatcher, Payload, Priority};
 use ntfy::error::Error as NtfyError;
@@ -12,6 +12,10 @@ use ntfy::error::Error as NtfyError;
 /// with HTTP 400 ("invalid request: actions invalid"), so the whole batch
 /// notification is lost. See https://docs.ntfy.sh/publish/#action-buttons
 const NTFY_MAX_ACTIONS: usize = 3;
+
+/// Changes listed in one digest message. No action buttons are attached, so
+/// the limit is the message size, not `NTFY_MAX_ACTIONS`.
+const DIGEST_CHANGES_PER_MESSAGE: usize = 10;
 
 pub async fn notify_commit(workload: &Workload) -> Result<(), NtfyError> {
     match load_settings() {
@@ -165,6 +169,53 @@ fn build_batch_payloads(
                 payload = payload.actions(actions);
             }
             payload
+        })
+        .collect()
+}
+
+/// Split a list of digest changes into one ntfy payload per
+/// [`DIGEST_CHANGES_PER_MESSAGE`] changes. No action buttons are attached.
+fn build_digest_payloads(changes: &[DigestChange], topic: &str) -> Vec<Payload> {
+    let chunks: Vec<&[DigestChange]> = changes.chunks(DIGEST_CHANGES_PER_MESSAGE).collect();
+    let total = chunks.len();
+
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let part = i + 1;
+            let title = if total > 1 {
+                format!("SlackWatch: image rebuilt ({}/{})", part, total)
+            } else {
+                "SlackWatch: image rebuilt".to_string()
+            };
+
+            let mut message = "**Image changed under the same tag**\n\n".to_string();
+            for change in *chunk {
+                let suffix = match change.running {
+                    RunningState::OnOldBuild => " — pods still run the old build",
+                    RunningState::OnNewBuild => " — pods already run the new build",
+                    RunningState::Unknown => "",
+                };
+                message.push_str(&format!(
+                    "- **{}** (`{}`): `{}` → `{}`{}\n",
+                    change.name,
+                    change.image,
+                    short_digest(&change.previous),
+                    short_digest(&change.current),
+                    suffix
+                ));
+            }
+            message.push_str(
+                "\nA restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy.",
+            );
+
+            Payload::new(topic)
+                .message(message)
+                .title(&title)
+                .tags(["Digest"])
+                .priority(Priority::Low)
+                .markdown(true)
         })
         .collect()
 }
