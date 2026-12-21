@@ -220,6 +220,50 @@ fn build_digest_payloads(changes: &[DigestChange], topic: &str) -> Vec<Payload> 
         .collect()
 }
 
+pub async fn send_digest_notification(changes: &[DigestChange]) -> Result<(), NtfyError> {
+    if changes.is_empty() {
+        log::info!("No digest changes to report");
+        return Ok(());
+    }
+
+    match load_settings() {
+        Ok(settings) => {
+            let url = settings.url.clone();
+            let topic = settings.topic.clone();
+            let token = settings.token.clone();
+
+            let dispatcher = dispatcher::builder(&url)
+                .credentials(Auth::credentials("", &token))
+                .build_blocking()?;
+
+            let payloads = build_digest_payloads(changes, &topic);
+
+            for (i, payload) in payloads.iter().enumerate() {
+                let part = i + 1;
+                match dispatcher.send(payload) {
+                    Ok(_) => log::info!(
+                        "Digest notification {}/{} sent successfully.",
+                        part,
+                        payloads.len()
+                    ),
+                    Err(e) => log::error!(
+                        "Failed to send digest notification {}/{}: {}",
+                        part,
+                        payloads.len(),
+                        e
+                    ),
+                }
+            }
+
+            Ok(())
+        }
+        Err(e) => {
+            log::info!("Failed to load settings: {}", e);
+            Ok(())
+        }
+    }
+}
+
 fn load_settings() -> Result<Ntfy, String> {
     let settings = Settings::new().unwrap_or_else(|err| {
         log::error!("Failed to load settings: {}", err);
