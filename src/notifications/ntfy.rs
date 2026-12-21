@@ -450,18 +450,15 @@ mod tests {
             payloads[0].title.as_deref(),
             Some("SlackWatch: image rebuilt")
         );
-        let message = &payloads[0].message;
-        assert!(message.starts_with("**Image changed under the same tag**\n\n"));
-        assert!(message.contains(
-            "- **api** (`ghcr.io/acme/api`): `0123456789ab` → `fedcba987654`\n"
-        ));
-        assert!(message.contains(
-            "- **web** (`ghcr.io/acme/web`): `aaaaaaaaaaaa` → `bbbbbbbbbbbb`\n"
-        ));
-        assert!(!message.contains("sha256:"));
-        assert!(message.ends_with(
-            "\nA restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy."
-        ));
+        let expected = concat!(
+            "**Image changed under the same tag**\n\n",
+            "- **api** (`ghcr.io/acme/api`): `0123456789ab` → `fedcba987654`\n",
+            "- **web** (`ghcr.io/acme/web`): `aaaaaaaaaaaa` → `bbbbbbbbbbbb`\n",
+            "\n",
+            "A restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy.",
+        );
+        assert_eq!(payloads[0].message.as_str(), expected);
+        assert!(!payloads[0].message.contains("sha256:"));
     }
 
     #[test]
@@ -491,6 +488,8 @@ mod tests {
         ];
 
         let payloads = build_digest_payloads(&changes, "topic");
+        assert_eq!(payloads.len(), 1);
+
         let lines: Vec<&str> = payloads[0]
             .message
             .lines()
@@ -547,10 +546,19 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, vec![10, 10, 1]);
-        assert!(payloads[0].message.contains("- **wl0** (`ghcr.io/acme/app`)"));
-        assert!(!payloads[0].message.contains("- **wl10** (`ghcr.io/acme/app`)"));
-        assert!(payloads[1].message.contains("- **wl10** (`ghcr.io/acme/app`)"));
-        assert!(payloads[2].message.contains("- **wl20** (`ghcr.io/acme/app`)"));
+
+        for (chunk_index, payload) in payloads.iter().enumerate() {
+            for change_index in 0..changes.len() {
+                let line_prefix = format!("- **wl{}** (`ghcr.io/acme/app`)", change_index);
+                assert_eq!(
+                    payload.message.contains(&line_prefix),
+                    change_index / DIGEST_CHANGES_PER_MESSAGE == chunk_index,
+                    "wl{} should be in chunk {}",
+                    change_index,
+                    chunk_index + 1
+                );
+            }
+        }
     }
 
     #[test]
@@ -566,6 +574,10 @@ mod tests {
         let payloads = build_digest_payloads(&changes, "topic");
 
         assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("SlackWatch: image rebuilt")
+        );
         assert_eq!(payloads[0].priority, Priority::Low);
         assert!(payloads[0].markdown);
         assert_eq!(payloads[0].tags, Some(vec!["Digest".to_string()]));
