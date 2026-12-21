@@ -409,14 +409,17 @@ where
     Ok((all_tags, exhausted))
 }
 
-/// The digest the registry serves for `image`'s tag, or `None` when the
-/// image has no tag to look up.
+/// Run the digest lookup for `image`, asking `fetch` for the registry
+/// request.
 ///
-/// A reference with both a tag and a digest is looked up by its tag, so the
-/// result is the digest the tag currently resolves to rather than the
-/// pinned one. Only the manifest digest is requested; no layers are
-/// downloaded.
-pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String> {
+/// `fetch` receives the tag-only reference the digest is asked for, so a
+/// reference with both a tag and a digest is looked up by its tag rather
+/// than by the pinned digest. Taking the request as a parameter keeps the
+/// lookup testable without a real registry.
+async fn lookup_digest<F>(image: &str, mut fetch: F) -> Result<Option<String>, String>
+where
+    F: FnMut(&Reference) -> DigestFuture<'static>,
+{
     let reference = Reference::try_from(image).map_err(|e| e.to_string())?;
     let Some(tag) = reference.tag() else {
         return Ok(None);
@@ -427,22 +430,10 @@ pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String>
         tag.to_owned(),
     );
     let registry = tag_reference.registry().to_owned();
-    let client = Client::new(ClientConfig::default());
     log::info!("Fetching digest for image: {:?}", tag_reference.tag());
 
-    // The closure clones the (cheap, reference-counted) client per attempt
-    // so the boxed future owns everything it needs.
-    let fetch = || -> DigestFuture<'static> {
-        let client = client.clone();
-        let reference = tag_reference.clone();
-        Box::pin(async move {
-            client
-                .fetch_manifest_digest(&reference, &RegistryAuth::Anonymous)
-                .await
-        })
-    };
-
-    let digest = digest_with_retries(&registry, image, fetch)
+    let attempt = || fetch(&tag_reference);
+    let digest = digest_with_retries(&registry, image, attempt)
         .await
         .map_err(|e| describe_fetch_error(image, &e))?;
     let digest = digest.trim();
@@ -450,6 +441,31 @@ pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String>
         return Err(format!("registry returned no digest for {image}"));
     }
     Ok(Some(digest.to_owned()))
+}
+
+/// The digest the registry serves for `image`'s tag, or `None` when the
+/// image has no tag to look up.
+///
+/// A reference with both a tag and a digest is looked up by its tag, so the
+/// result is the digest the tag currently resolves to rather than the
+/// pinned one. Only the manifest digest is requested; no layers are
+/// downloaded.
+pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String> {
+    let client = Client::new(ClientConfig::default());
+
+    // The closure clones the (cheap, reference-counted) client per attempt
+    // so the boxed future owns everything it needs.
+    let fetch = |reference: &Reference| -> DigestFuture<'static> {
+        let client = client.clone();
+        let reference = reference.clone();
+        Box::pin(async move {
+            client
+                .fetch_manifest_digest(&reference, &RegistryAuth::Anonymous)
+                .await
+        })
+    };
+
+    lookup_digest(image, fetch).await
 }
 
 /// Identify the repository an image's tags are listed from
@@ -759,5 +775,84 @@ mod tests {
             message: "boom".to_string(),
         };
         assert_eq!(describe_fetch_error("foo", &err), err.to_string());
+    }
+
+    /// A digest answer served by a fake registry, so the lookup can be
+    /// exercised without any network access.
+    fn digest_answer(digest: &'static str) -> impl FnMut(&Reference) -> DigestFuture<'static> {
+        move |_reference| Box::pin(async move { Ok(digest.to_owned()) })
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_returns_digest_on_success() {
+        let digest = lookup_digest(
+            "digest-test-1.invalid/team/app:1.2.3",
+            digest_answer("sha256:0123456789abcdef"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(digest.as_deref(), Some("sha256:0123456789abcdef"));
+    }
+
+    #[tokio::test]
+    async fn digest_only_reference_has_no_tag_to_look_up() {
+        // Nothing can move under a pinned digest, so no request is made.
+        let fetch = |_reference: &Reference| -> DigestFuture<'static> {
+            panic!("a digest-only reference must not be looked up")
+        };
+        let digest = lookup_digest(
+            "digest-only.invalid/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(digest, None);
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_rejects_malformed_references() {
+        assert_eq!(
+            get_digest_for_image("").await.unwrap_err(),
+            "repository name must have at least one component"
+        );
+        assert_eq!(
+            get_digest_for_image("definitely not a reference")
+                .await
+                .unwrap_err(),
+            "invalid reference format"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_rejects_an_empty_digest() {
+        let err = lookup_digest(
+            "digest-test-2.invalid/team/app:1.2.3",
+            digest_answer("   \n"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "registry returned no digest for digest-test-2.invalid/team/app:1.2.3"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_of_pinned_reference_uses_its_tag() {
+        let image = "digest-test-3.invalid/team/app:1.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut asked: Option<Reference> = None;
+        let fetch = |reference: &Reference| -> DigestFuture<'static> {
+            asked = Some(reference.clone());
+            Box::pin(async { Ok("sha256:fedcba9876543210".to_owned()) })
+        };
+        let digest = lookup_digest(image, fetch).await.unwrap();
+        assert_eq!(digest.as_deref(), Some("sha256:fedcba9876543210"));
+
+        // The pinned digest must not be what is asked for: only the tag.
+        let asked = asked.expect("the lookup should ask the registry");
+        assert_eq!(asked.registry(), "digest-test-3.invalid");
+        assert_eq!(asked.repository(), "team/app");
+        assert_eq!(asked.tag(), Some("1.2.3"));
+        assert_eq!(asked.digest(), None);
     }
 }
