@@ -2,6 +2,7 @@
 use crate::models::{DigestStatus, UpdateStatus, Workload};
 use futures::future::join_all;
 use k8s_openapi::api::core::v1::Pod;
+use oci_distribution::Reference;
 use kube::{
     api::{Api, ListParams},
     Client as KubeClient, Error as KubeError, ResourceExt,
@@ -26,6 +27,40 @@ impl Client {
     }
 }
 
+/// The tag of an image reference; `latest` when it has none.
+fn image_tag(image: &str) -> String {
+    match Reference::try_from(image) {
+        Ok(reference) => reference.tag().unwrap_or("latest").to_string(),
+        Err(_) => {
+            // Only the last path segment can hold a tag, so a registry port is not one.
+            let last = image.rsplit('/').next().unwrap_or(image);
+            let last = last.split('@').next().unwrap_or(last);
+            last.split(':').nth(1).unwrap_or("latest").to_string()
+        }
+    }
+}
+
+/// The `sha256:<hex>` after `@` in an `imageID`.
+fn digest_in_image_id(image_id: &str) -> Option<String> {
+    let (_, hex) = image_id.rsplit_once("@sha256:")?;
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("sha256:{hex}"))
+    } else {
+        None
+    }
+}
+
+/// The digest the named container of `pod` runs, when the runtime reports one.
+fn running_digest_of(pod: &Pod, container: &str) -> Option<String> {
+    pod.status
+        .as_ref()?
+        .container_statuses
+        .as_ref()?
+        .iter()
+        .find(|status| status.name == container)
+        .and_then(|status| digest_in_image_id(&status.image_id))
+}
+
 async fn create_workload_from_pod(pod: Pod) -> Option<Workload> {
     let annotations = pod.metadata.annotations.as_ref()?;
     if annotations.get("slackwatch.enable") != Some(&"true".to_string()) {
@@ -37,8 +72,8 @@ async fn create_workload_from_pod(pod: Pod) -> Option<Workload> {
     let container = spec.containers.first()?;
     let name = container.name.clone();
     let image = container.image.clone().unwrap_or_default();
-    let image_parts: Vec<&str> = image.split(':').collect();
-    let current_version = image_parts.get(1).unwrap_or(&"latest").to_string();
+    let current_version = image_tag(&image);
+    let running_digest = running_digest_of(&pod, &name);
 
 Some(Workload {
          name,
@@ -55,11 +90,11 @@ Some(Workload {
          scan_exhausted: "False".to_string(),
          error: None,
          auto_upgrade: annotations.get("slackwatch.autoupgrade").cloned(),
-         running_digest: None,
+         running_digest,
          registry_digest: None,
          digest_status: DigestStatus::Unknown,
          digest_changed_at: None,
-         digest_policy: None,
+         digest_policy: annotations.get("slackwatch.digest").cloned(),
      })
  }
 
