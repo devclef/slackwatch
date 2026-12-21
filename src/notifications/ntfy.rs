@@ -308,6 +308,23 @@ mod tests {
         payload.actions.as_ref().map(|a| a.len()).unwrap_or(0)
     }
 
+    fn digest_change(
+        name: &str,
+        image: &str,
+        previous: &str,
+        current: &str,
+        running: RunningState,
+    ) -> DigestChange {
+        DigestChange {
+            name: name.to_string(),
+            namespace: "default".to_string(),
+            image: image.to_string(),
+            previous: previous.to_string(),
+            current: current.to_string(),
+            running,
+        }
+    }
+
     #[test]
     fn test_build_batch_payloads_single_chunk() {
         let workloads: Vec<Workload> = (0..3).map(|i| test_workload(&format!("wl{}", i))).collect();
@@ -361,6 +378,154 @@ mod tests {
         assert!(url.contains("latest_version=1.1.0"));
         assert!(url.contains("token=secret-token"));
         assert_eq!(actions[0].label, "Upgrade");
+    }
+
+    #[test]
+    fn digest_payload_lists_each_change_with_short_digests() {
+        let changes = vec![
+            digest_change(
+                "api",
+                "ghcr.io/acme/api",
+                "sha256:0123456789abcdef",
+                "sha256:fedcba9876543210",
+                RunningState::Unknown,
+            ),
+            digest_change(
+                "web",
+                "ghcr.io/acme/web",
+                "sha256:aaaaaaaaaaaa1111",
+                "sha256:bbbbbbbbbbbb2222",
+                RunningState::Unknown,
+            ),
+        ];
+
+        let payloads = build_digest_payloads(&changes, "topic");
+
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("SlackWatch: image rebuilt")
+        );
+        let message = &payloads[0].message;
+        assert!(message.starts_with("**Image changed under the same tag**\n\n"));
+        assert!(message.contains(
+            "- **api** (`ghcr.io/acme/api`): `0123456789ab` → `fedcba987654`\n"
+        ));
+        assert!(message.contains(
+            "- **web** (`ghcr.io/acme/web`): `aaaaaaaaaaaa` → `bbbbbbbbbbbb`\n"
+        ));
+        assert!(!message.contains("sha256:"));
+        assert!(message.ends_with(
+            "\nA restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy."
+        ));
+    }
+
+    #[test]
+    fn digest_payload_running_state_suffixes() {
+        let changes = vec![
+            digest_change(
+                "old-build",
+                "ghcr.io/acme/old",
+                "sha256:1111111111111111",
+                "sha256:2222222222222222",
+                RunningState::OnOldBuild,
+            ),
+            digest_change(
+                "new-build",
+                "ghcr.io/acme/new",
+                "sha256:3333333333333333",
+                "sha256:4444444444444444",
+                RunningState::OnNewBuild,
+            ),
+            digest_change(
+                "unknown-build",
+                "ghcr.io/acme/unknown",
+                "sha256:5555555555555555",
+                "sha256:6666666666666666",
+                RunningState::Unknown,
+            ),
+        ];
+
+        let payloads = build_digest_payloads(&changes, "topic");
+        let lines: Vec<&str> = payloads[0]
+            .message
+            .lines()
+            .filter(|line| line.starts_with("- **"))
+            .collect();
+
+        assert_eq!(
+            lines,
+            vec![
+                "- **old-build** (`ghcr.io/acme/old`): `111111111111` → `222222222222` — pods still run the old build",
+                "- **new-build** (`ghcr.io/acme/new`): `333333333333` → `444444444444` — pods already run the new build",
+                "- **unknown-build** (`ghcr.io/acme/unknown`): `555555555555` → `666666666666`",
+            ]
+        );
+    }
+
+    #[test]
+    fn digest_payloads_chunk_at_ten() {
+        let changes: Vec<DigestChange> = (0..21)
+            .map(|i| {
+                digest_change(
+                    &format!("wl{}", i),
+                    "ghcr.io/acme/app",
+                    "sha256:0000000000000000",
+                    "sha256:1111111111111111",
+                    RunningState::Unknown,
+                )
+            })
+            .collect();
+
+        let payloads = build_digest_payloads(&changes, "topic");
+
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("SlackWatch: image rebuilt (1/3)")
+        );
+        assert_eq!(
+            payloads[1].title.as_deref(),
+            Some("SlackWatch: image rebuilt (2/3)")
+        );
+        assert_eq!(
+            payloads[2].title.as_deref(),
+            Some("SlackWatch: image rebuilt (3/3)")
+        );
+        let counts: Vec<usize> = payloads
+            .iter()
+            .map(|payload| {
+                payload
+                    .message
+                    .lines()
+                    .filter(|line| line.starts_with("- **"))
+                    .count()
+            })
+            .collect();
+        assert_eq!(counts, vec![10, 10, 1]);
+        assert!(payloads[0].message.contains("- **wl0** (`ghcr.io/acme/app`)"));
+        assert!(!payloads[0].message.contains("- **wl10** (`ghcr.io/acme/app`)"));
+        assert!(payloads[1].message.contains("- **wl10** (`ghcr.io/acme/app`)"));
+        assert!(payloads[2].message.contains("- **wl20** (`ghcr.io/acme/app`)"));
+    }
+
+    #[test]
+    fn digest_payload_has_low_priority_and_no_actions() {
+        let changes = vec![digest_change(
+            "api",
+            "ghcr.io/acme/api",
+            "sha256:0123456789abcdef",
+            "sha256:fedcba9876543210",
+            RunningState::OnOldBuild,
+        )];
+
+        let payloads = build_digest_payloads(&changes, "topic");
+
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].priority, Priority::Low);
+        assert!(payloads[0].markdown);
+        assert_eq!(payloads[0].tags, Some(vec!["Digest".to_string()]));
+        assert_eq!(action_count(&payloads[0]), 0);
     }
 
     #[test]
