@@ -1,6 +1,6 @@
-use crate::models::{DigestStatus, UpdateStatus, Workload};
+use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, Error, Result, ToSql};
+use rusqlite::{Connection, Error, OptionalExtension, Result, ToSql};
 
 pub fn create_table_if_not_exist() -> Result<()> {
     let conn = Connection::open("data.db")?;
@@ -76,6 +76,75 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, sql_type:
         conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, sql_type), [])?;
     }
     Ok(())
+}
+
+/// The newest observation (highest id) for this workload and image string.
+pub fn latest_digest_observation(
+    name: &str,
+    namespace: &str,
+    image: &str,
+) -> Result<Option<DigestObservation>> {
+    let conn = Connection::open("data.db")?;
+    latest_digest_observation_with(&conn, name, namespace, image)
+}
+
+fn latest_digest_observation_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    image: &str,
+) -> Result<Option<DigestObservation>> {
+    conn.query_row(
+        "SELECT digest, previous_digest, running_digest, observed_at
+                   FROM digest_observations
+                   WHERE name = ?1 AND namespace = ?2 AND image = ?3
+                   ORDER BY id DESC LIMIT 1",
+        rusqlite::params![name, namespace, image],
+        |row| {
+            Ok(DigestObservation {
+                digest: row.get(0)?,
+                previous_digest: row.get(1)?,
+                running_digest: row.get(2)?,
+                observed_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Record one digest observation for this workload and image string.
+pub fn record_digest_observation(
+    name: &str,
+    namespace: &str,
+    image: &str,
+    observation: &DigestObservation,
+) -> Result<()> {
+    let conn = Connection::open("data.db")?;
+    record_digest_observation_with(&conn, name, namespace, image, observation)
+}
+
+fn record_digest_observation_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    image: &str,
+    observation: &DigestObservation,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO digest_observations
+                   (name, namespace, image, digest, previous_digest, running_digest, observed_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            name,
+            namespace,
+            image,
+            observation.digest,
+            observation.previous_digest,
+            observation.running_digest,
+            observation.observed_at,
+        ],
+    )
+    .map(|_| ())
 }
 
 /// Read an optional text column; empty strings map back to `None`.
