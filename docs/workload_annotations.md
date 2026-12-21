@@ -16,6 +16,31 @@ description: A comma-seperated list of regex patterns to apply to tags. Only tag
 ### `slackwatch.exclude`
 description: A comma-seperated list of regex patterns to apply to tags. Tags which match will be ignored by slackwatch during evaluation.
 
+### `slackwatch.digest`
+description: Checks whether the image tag now points to a different build in the registry, such as when a tag is re-pushed. This is separate from the version-tag update check.
+
+The first scan records the registry digest as a baseline and does not notify. A later scan notifies when the digest behind the same tag changes. Each change is notified once.
+
+| Value | Effect |
+|-------|--------|
+| absent, empty, `notify`, `on`, `true` | Enable the digest check (default) |
+| `off`, `none`, `false`, `disabled` | Disable the digest check for this workload |
+| anything else | Invalid: the value is reported in the workload's error field when that field is empty, and the digest check is skipped |
+
+Values are trimmed and case-insensitive.
+
+The notification line for each change ends according to what the pods are running:
+
+| Line ending | Meaning |
+|-------------|---------|
+| `— pods still run the old build` | The pods still run the build that was replaced. |
+| `— pods already run the new build` | The pods already run the rebuilt image. |
+| no suffix | SlackWatch could not determine which build the pods run. |
+
+Notes:
+- A restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy of the tag.
+- Private images are not supported because registry lookups are anonymous.
+
 
 ## If using automated gitops commits
 
