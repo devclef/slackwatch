@@ -48,6 +48,18 @@ return (
       <div className="workload-version">Current Tag {workload.current_version}</div>
       <div className="workload-image">Image: {workload.image}</div>
       <div className="workload-last-scanned">Last Scanned: {workload.last_scanned}</div>
+      {workload.registry_digest && (
+        <div className="workload-digest" title={workload.registry_digest}>
+          Digest: {workload.registry_digest.replace(/^sha256:/, '').slice(0, 12)}
+        </div>
+      )}
+      {workload.digest_status === 'Changed' && (
+        <div className="digest-changed">
+          {workload.digest_changed_at
+            ? `Rebuilt upstream · detected ${workload.digest_changed_at.slice(0, 10)}`
+            : 'Rebuilt upstream'}
+        </div>
+      )}
       {workload.auto_upgrade && (
         <div className="auto-upgrade-policy">Auto-upgrade: {workload.auto_upgrade}</div>
       )}
