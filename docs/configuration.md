@@ -23,6 +23,7 @@ schedule = "0 0 9-22/2 * * *"
 data_dir = "/app/slackwatch/data"
 registry_max_pages = 500
 auto_upgrade_enabled = true
+digest_check_enabled = true
 ```
 ---
 
@@ -51,6 +52,13 @@ description: The maximum number of `tags/list` pages to fetch per image before a
 default: `true`
 
 description: Global switch for [annotation-driven auto-upgrades](workload_annotations.md#slackwatchautoupgrade). Auto-upgrades only happen for workloads with a `slackwatch.autoupgrade` annotation; set this to `false` to pause all of them without editing annotations. Overridable via `SLACKWATCH_SYSTEM.AUTO_UPGRADE_ENABLED`.
+
+---
+
+#### digest_check_enabled
+default: `true`
+
+description: Global switch for the [same-tag rebuild check](workload_annotations.md#slackwatchdigest). When `true`, slackwatch compares the registry digest behind each watched tag with the digest it recorded on previous scans and notifies when the tag points to a new build. Set this to `false` to pause all digest checks: no digest is looked up, no observation is stored, and no digest notification is sent. A workload can still opt out on its own with the `slackwatch.digest` annotation. Overridable via `SLACKWATCH_SYSTEM.DIGEST_CHECK_ENABLED`.
 
 ---
 
