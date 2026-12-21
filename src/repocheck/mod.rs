@@ -227,6 +227,79 @@ async fn fetch_tags_page(
     }
 }
 
+/// One owned digest request, so the retry loop can be driven by a plain
+/// `FnMut` closure and unit-tested without a real registry.
+type DigestFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, OciDistributionError>> + Send + 'a>>;
+
+/// Run one digest request under the shared per-registry pace.
+///
+/// A rate-limited (429) request slows the shared per-registry [`Pace`] and
+/// is retried up to `MAX_RATE_LIMIT_RETRIES` times; a registry asking for a
+/// retry-after above `MAX_PACE` is given up on at once. A timed-out request
+/// is retried up to `MAX_TIMEOUT_RETRIES` times with exponential backoff,
+/// and any other failure is returned immediately.
+async fn digest_with_retries<F>(
+    registry: &str,
+    what: &str,
+    mut fetch: F,
+) -> Result<String, OciDistributionError>
+where
+    F: FnMut() -> DigestFuture<'static>,
+{
+    let mut rate_limited = 0usize;
+    let mut timeouts = 0usize;
+
+    loop {
+        let pace = with_pace(registry, |p| p.0);
+        if !pace.is_zero() {
+            tokio::time::sleep(pace).await;
+        }
+
+        match tokio::time::timeout(REQUEST_TIMEOUT, fetch()).await {
+            Ok(Ok(digest)) => {
+                with_pace(registry, Pace::on_success);
+                return Ok(digest);
+            }
+            Ok(Err(e)) if is_rate_limited(&e) => {
+                rate_limited += 1;
+                let hint = retry_after_hint(&e);
+                if rate_limited > MAX_RATE_LIMIT_RETRIES || hint.is_some_and(|h| h > MAX_PACE) {
+                    log::warn!(
+                        "Giving up on the digest of {what}: still rate limited by {registry} after {rate_limited} attempts ({e})"
+                    );
+                    return Err(e);
+                }
+                let pace = with_pace(registry, |p| {
+                    p.on_rate_limited(hint);
+                    p.0
+                });
+                log::info!(
+                    "Rate limited by {registry} fetching the digest of {what}; pacing requests at {pace:?} (retry {rate_limited}/{MAX_RATE_LIMIT_RETRIES})"
+                );
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                timeouts += 1;
+                let err = OciDistributionError::GenericError(Some(format!(
+                    "timed out after {REQUEST_TIMEOUT:?} fetching the digest of {what}"
+                )));
+                if timeouts > MAX_TIMEOUT_RETRIES {
+                    log::warn!(
+                        "Giving up on the digest of {what} after {timeouts} attempts: {err}"
+                    );
+                    return Err(err);
+                }
+                let delay = FIRST_TIMEOUT_DELAY * 2u32.pow(timeouts as u32 - 1);
+                log::warn!(
+                    "{err}. Retrying in {delay:?} (attempt {timeouts}/{MAX_TIMEOUT_RETRIES})"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 /// A single `tags/list` page, owned by the caller (no borrows of the
 /// request context), so pagination can be driven by plain `FnMut` closures
 /// and unit-tested without a real registry.
@@ -334,6 +407,49 @@ where
     }
 
     Ok((all_tags, exhausted))
+}
+
+/// The digest the registry serves for `image`'s tag, or `None` when the
+/// image has no tag to look up.
+///
+/// A reference with both a tag and a digest is looked up by its tag, so the
+/// result is the digest the tag currently resolves to rather than the
+/// pinned one. Only the manifest digest is requested; no layers are
+/// downloaded.
+pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String> {
+    let reference = Reference::try_from(image).map_err(|e| e.to_string())?;
+    let Some(tag) = reference.tag() else {
+        return Ok(None);
+    };
+    let tag_reference = Reference::with_tag(
+        reference.registry().to_owned(),
+        reference.repository().to_owned(),
+        tag.to_owned(),
+    );
+    let registry = tag_reference.registry().to_owned();
+    let client = Client::new(ClientConfig::default());
+    log::info!("Fetching digest for image: {:?}", tag_reference.tag());
+
+    // The closure clones the (cheap, reference-counted) client per attempt
+    // so the boxed future owns everything it needs.
+    let fetch = || -> DigestFuture<'static> {
+        let client = client.clone();
+        let reference = tag_reference.clone();
+        Box::pin(async move {
+            client
+                .fetch_manifest_digest(&reference, &RegistryAuth::Anonymous)
+                .await
+        })
+    };
+
+    let digest = digest_with_retries(&registry, image, fetch)
+        .await
+        .map_err(|e| describe_fetch_error(image, &e))?;
+    let digest = digest.trim();
+    if digest.is_empty() {
+        return Err(format!("registry returned no digest for {image}"));
+    }
+    Ok(Some(digest.to_owned()))
 }
 
 /// Identify the repository an image's tags are listed from
