@@ -84,6 +84,11 @@ fn result_or_error(workload: &Workload, scanned: Result<ScanResult, String>) -> 
                     scan_exhausted: "False".to_string(),
                     error: Some(e.to_string()),
                     auto_upgrade: workload.auto_upgrade.clone(),
+                    running_digest: workload.running_digest.clone(),
+                    registry_digest: workload.registry_digest.clone(),
+                    digest_status: workload.digest_status,
+                    digest_changed_at: workload.digest_changed_at.clone(),
+                    digest_policy: workload.digest_policy.clone(),
                 },
                 auto_upgrade_target: None,
             }
@@ -376,6 +381,11 @@ let workload = Workload {
          scan_exhausted: exhausted.to_string(),
          error: policy_error,
          auto_upgrade: workload.auto_upgrade.clone(),
+         running_digest: workload.running_digest.clone(),
+         registry_digest: workload.registry_digest.clone(),
+         digest_status: workload.digest_status,
+         digest_changed_at: workload.digest_changed_at.clone(),
+         digest_policy: workload.digest_policy.clone(),
      };
     Ok(ScanResult {
         workload,

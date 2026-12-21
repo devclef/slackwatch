@@ -1,4 +1,4 @@
-use crate::models::{UpdateStatus, Workload};
+use crate::models::{DigestStatus, UpdateStatus, Workload};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Error, Result, ToSql};
 
@@ -32,6 +32,10 @@ fn create_tables(conn: &Connection) -> Result<()> {
     // Columns added after the initial schema; existing databases get them
     // appended so `SELECT *` column positions stay stable.
     add_column_if_missing(conn, "workloads", "auto_upgrade", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "running_digest", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "registry_digest", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "digest_status", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "digest_changed_at", "TEXT")?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS auto_upgrades (
                    id           INTEGER PRIMARY KEY,
@@ -61,36 +65,58 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, sql_type:
     Ok(())
 }
 
+/// Read an optional text column; empty strings map back to `None`.
+fn read_optional_text(row: &rusqlite::Row, column: &str) -> Option<String> {
+    row.get::<_, Option<String>>(column)
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())
+}
+
 /// Read the optional `auto_upgrade` column; empty strings are stored for
 /// workloads without the annotation and map back to `None`.
 fn read_auto_upgrade(row: &rusqlite::Row) -> Option<String> {
-    row.get::<_, Option<String>>("auto_upgrade")
-        .ok()
-        .flatten()
-        .filter(|p| !p.is_empty())
+    read_optional_text(row, "auto_upgrade")
+}
+
+fn read_digest_status(row: &rusqlite::Row) -> DigestStatus {
+    read_optional_text(row, "digest_status")
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_default()
+}
+
+fn workload_from_row(row: &rusqlite::Row<'_>) -> Result<Workload> {
+    Ok(Workload {
+        name: row.get(1)?,
+        image: row.get(2)?,
+        namespace: row.get(3)?,
+        git_ops_repo: row.get(4)?,
+        include_pattern: row.get(5)?,
+        exclude_pattern: row.get(6)?,
+        update_available: row.get(7)?,
+        current_version: row.get(8)?,
+        latest_version: row.get(9)?,
+        last_scanned: row.get(10)?,
+        git_directory: row.get(13)?,
+        scan_exhausted: row.get(14)?,
+        error: row.get(15).ok(),
+        auto_upgrade: read_auto_upgrade(row),
+        running_digest: read_optional_text(row, "running_digest"),
+        registry_digest: read_optional_text(row, "registry_digest"),
+        digest_status: read_digest_status(row),
+        digest_changed_at: read_optional_text(row, "digest_changed_at"),
+        digest_policy: None,
+    })
 }
 
 pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
     let conn = Connection::open("data.db")?;
+    return_workload_with(&conn, &name, &namespace)
+}
+
+fn return_workload_with(conn: &Connection, name: &str, namespace: &str) -> Result<Workload> {
     let mut stmt = conn.prepare("SELECT * FROM workloads WHERE name = ?1 AND namespace = ?2")?;
-    let mut workload = stmt.query_map([&name, &namespace], |row| {
-        Ok(Workload {
-            name: row.get(1)?,
-            image: row.get(2)?,
-            namespace: row.get(3)?,
-            git_ops_repo: row.get(4)?,
-            include_pattern: row.get(5)?,
-            exclude_pattern: row.get(6)?,
-            update_available: row.get(7)?,
-            current_version: row.get(8)?,
-            latest_version: row.get(9)?,
-            last_scanned: row.get(10)?,
-            git_directory: row.get(13)?,
-            scan_exhausted: row.get(14)?,
-            error: row.get(15).ok(),
-            auto_upgrade: read_auto_upgrade(row),
-        })
-    })?;
+    let mut workload = stmt.query_map([name, namespace], workload_from_row)?;
     if let Some(w) = workload.next() {
         w
     } else {
@@ -100,6 +126,10 @@ pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
 
 pub fn return_all_workloads() -> Result<Vec<Workload>> {
     let conn = Connection::open("data.db")?;
+    return_all_workloads_with(&conn)
+}
+
+fn return_all_workloads_with(conn: &Connection) -> Result<Vec<Workload>> {
     // only get latest unique name and namespace combinations
     //let mut stmt = conn.prepare("SELECT * FROM workloads WHERE scan_id IN (SELECT MAX(scan_id) FROM workloads GROUP BY scan_type)")?;
     let mut stmt = conn.prepare("WITH MaxScanID AS (
@@ -128,24 +158,7 @@ SELECT
 FROM FilteredByScanID f
 JOIN MaxLastScanned mls ON f.name = mls.name AND f.namespace = mls.namespace AND f.last_scanned = mls.max_last_scanned
 ")?;
-    let workloads = stmt.query_map([], |row| {
-        Ok(Workload {
-            name: row.get(1)?,
-            image: row.get(2)?,
-            namespace: row.get(3)?,
-            git_ops_repo: row.get(4)?,
-            include_pattern: row.get(5)?,
-            exclude_pattern: row.get(6)?,
-            update_available: row.get(7)?,
-            current_version: row.get(8)?,
-            latest_version: row.get(9)?,
-            last_scanned: row.get(10)?,
-            git_directory: row.get(13)?,
-            scan_exhausted: row.get(14)?,
-            error: row.get(15).ok(),
-            auto_upgrade: read_auto_upgrade(row),
-        })
-    })?;
+    let workloads = stmt.query_map([], workload_from_row)?;
     let mut result = Vec::new();
     for workload in workloads {
         result.push(workload?);
@@ -181,10 +194,14 @@ pub fn get_latest_scan_id() -> std::result::Result<i32, Error> {
 
 pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
     let conn = Connection::open("data.db")?;
+    insert_workload_with(&conn, workload, scan_id)
+}
+
+fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
     //get scan_id
     conn.execute(
-         "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade, running_digest, registry_digest, digest_status, digest_changed_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
          [
              &workload.name,
              &workload.image,
@@ -202,6 +219,10 @@ pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
              &workload.scan_exhausted.to_string(),
              workload.error.as_deref().unwrap_or(""),
              workload.auto_upgrade.as_deref().unwrap_or_default(),
+             workload.running_digest.as_deref().unwrap_or_default(),
+             workload.registry_digest.as_deref().unwrap_or_default(),
+             &workload.digest_status.to_string(),
+             workload.digest_changed_at.as_deref().unwrap_or_default(),
          ],
      ).map_err(|e| {
          log::error!("Failed to insert workload into database: {}", e);
@@ -288,6 +309,11 @@ mod tests {
             scan_exhausted: "False".to_string(),
             error: None,
             auto_upgrade: Some("minor".to_string()),
+            running_digest: None,
+            registry_digest: None,
+            digest_status: DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
         }
     }
 
@@ -332,6 +358,108 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(policies, vec![None, Some("minor".to_string())]);
+    }
+
+    #[test]
+    fn migrates_schema_and_reads_digest_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Schema as created before the digest columns were added.
+        conn.execute(
+            "CREATE TABLE workloads (
+                   id INTEGER PRIMARY KEY, name TEXT NOT NULL, image TEXT NOT NULL,
+                   namespace TEXT NOT NULL, git_ops_repo TEXT, include_pattern TEXT,
+                   exclude_pattern TEXT, update_available TEXT, current_version TEXT NOT NULL,
+                   latest_version TEXT NOT NULL, last_scanned TEXT NOT NULL, scan_id INTEGER,
+                   scan_type TEXT, git_directory TEXT, scan_exhausted TEXT, regex_error TEXT,
+                   auto_upgrade TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workloads (name, image, namespace, update_available, current_version,
+                   latest_version, last_scanned, scan_id, scan_type, scan_exhausted, regex_error)
+                   VALUES ('old', 'img', 'default', 'NotAvailable', '1.0.0', '', 'now', 1,
+                           'old', 'False', '')",
+            [],
+        )
+        .unwrap();
+
+        create_tables(&conn).unwrap();
+        // Idempotent on an already-migrated database.
+        create_tables(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO workloads (name, image, namespace, update_available, current_version,
+                   latest_version, last_scanned, scan_id, scan_type, scan_exhausted, regex_error,
+                   running_digest, registry_digest, digest_status, digest_changed_at)
+                   VALUES ('empty', 'img', 'default', 'NotAvailable', '1.0.0', '', 'now', 2,
+                           'empty', 'False', '', '', '', '', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workloads (name, image, namespace, update_available, current_version,
+                   latest_version, last_scanned, scan_id, scan_type, scan_exhausted, regex_error,
+                   running_digest, registry_digest, digest_status, digest_changed_at)
+                   VALUES ('invalid', 'img', 'default', 'NotAvailable', '1.0.0', '', 'now', 3,
+                           'invalid', 'False', '', 'sha256:running', 'sha256:registry',
+                           'not-a-status', '2026-10-25T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let old = return_workload_with(&conn, "old", "default").unwrap();
+        assert_eq!(old.running_digest, None);
+        assert_eq!(old.registry_digest, None);
+        assert_eq!(old.digest_status, DigestStatus::Unknown);
+        assert_eq!(old.digest_changed_at, None);
+        assert_eq!(old.digest_policy, None);
+
+        let empty = return_workload_with(&conn, "empty", "default").unwrap();
+        assert_eq!(empty.running_digest, None);
+        assert_eq!(empty.registry_digest, None);
+        assert_eq!(empty.digest_status, DigestStatus::Unknown);
+        assert_eq!(empty.digest_changed_at, None);
+
+        let invalid = return_workload_with(&conn, "invalid", "default").unwrap();
+        assert_eq!(invalid.running_digest.as_deref(), Some("sha256:running"));
+        assert_eq!(invalid.registry_digest.as_deref(), Some("sha256:registry"));
+        assert_eq!(invalid.digest_status, DigestStatus::Unknown);
+        assert_eq!(
+            invalid.digest_changed_at.as_deref(),
+            Some("2026-10-25T00:00:00Z")
+        );
+        assert_eq!(invalid.digest_policy, None);
+    }
+
+    #[test]
+    fn digest_columns_round_trip_through_insert() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+
+        let mut workload = workload();
+        workload.running_digest = Some("sha256:running".to_string());
+        workload.registry_digest = Some("sha256:registry".to_string());
+        workload.digest_status = DigestStatus::Changed;
+        workload.digest_changed_at = Some("2026-10-25T00:00:00Z".to_string());
+        workload.digest_policy = Some("all".to_string());
+
+        insert_workload_with(&conn, &workload, 42).unwrap();
+
+        let stored = return_workload_with(&conn, "app", "default").unwrap();
+        assert_eq!(stored.running_digest, workload.running_digest);
+        assert_eq!(stored.registry_digest, workload.registry_digest);
+        assert_eq!(stored.digest_status, DigestStatus::Changed);
+        assert_eq!(stored.digest_changed_at, workload.digest_changed_at);
+        assert_eq!(stored.digest_policy, None);
+
+        let all = return_all_workloads_with(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].running_digest, workload.running_digest);
+        assert_eq!(all[0].registry_digest, workload.registry_digest);
+        assert_eq!(all[0].digest_status, DigestStatus::Changed);
+        assert_eq!(all[0].digest_changed_at, workload.digest_changed_at);
+        assert_eq!(all[0].digest_policy, None);
     }
 
     #[test]
