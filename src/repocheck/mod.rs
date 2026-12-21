@@ -855,4 +855,130 @@ mod tests {
         assert_eq!(asked.tag(), Some("1.2.3"));
         assert_eq!(asked.digest(), None);
     }
+
+    /// `oci-distribution` builds its reference parser lazily, so the first
+    /// `Reference::try_from` in a process takes about a second. Warm it up
+    /// before timing anything so the assertions measure the pacing logic,
+    /// not the one-time parser setup.
+    fn warm_reference_parser() {
+        let _ = Reference::try_from("warm-up.invalid/team/app:1.0.0");
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_retries_once_after_rate_limit() {
+        warm_reference_parser();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let image = "digest-retry-rate-limit.invalid/team/app:1.2.3";
+        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+            let attempt = calls_in.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Err(rate_limit_error("retry-after: 1ms, allowed: 10/minute"))
+                } else {
+                    Ok("sha256:0123456789abcdef".to_owned())
+                }
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let digest = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_digest(image, fetch),
+        )
+        .await
+        .expect("the retry must not take longer than the pacing delay")
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(digest.as_deref(), Some("sha256:0123456789abcdef"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The 429 raises the shared per-registry pace to MIN_PACE, and the
+        // retry waits that long before asking again.
+        assert!(
+            elapsed >= MIN_PACE,
+            "retry was not paced: only {elapsed:?} elapsed"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "retry slept longer than the pacing delay: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_returns_other_errors_at_once() {
+        warm_reference_parser();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let image = "digest-retry-other-error.invalid/team/app:1.2.3";
+        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+            calls_in.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(OciDistributionError::ServerError {
+                    code: 500,
+                    url: "https://digest-retry-other-error.invalid/v2/team/app/manifests/1.2.3"
+                        .to_string(),
+                    message: "boom".to_string(),
+                })
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_digest(image, fetch),
+        )
+        .await
+        .expect("a non-429 failure must not be retried")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        // A non-429 failure is returned as-is: one request, no pacing delay.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a non-429 failure should be returned at once: {elapsed:?}"
+        );
+        let expected = OciDistributionError::ServerError {
+            code: 500,
+            url: "https://digest-retry-other-error.invalid/v2/team/app/manifests/1.2.3"
+                .to_string(),
+            message: "boom".to_string(),
+        };
+        assert_eq!(err, describe_fetch_error(image, &expected));
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_gives_up_on_long_retry_after() {
+        warm_reference_parser();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let image = "digest-retry-long-hint.invalid/team/app:1.2.3";
+        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+            calls_in.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(rate_limit_error("retry-after: 1h, allowed: 0/minute"))
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_digest(image, fetch),
+        )
+        .await
+        .expect("a retry-after above MAX_PACE must not be waited for")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        // A retry-after above MAX_PACE is not waited for: one request, no
+        // sleep, and the 429 is handed back.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a long retry-after should not be slept through: {elapsed:?}"
+        );
+        let expected = rate_limit_error("retry-after: 1h, allowed: 0/minute");
+        assert_eq!(err, describe_fetch_error(image, &expected));
+    }
 }
