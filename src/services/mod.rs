@@ -1,4 +1,5 @@
 pub mod auto_upgrade;
+pub mod digest;
 pub mod scheduler;
 pub mod workloads;
 
