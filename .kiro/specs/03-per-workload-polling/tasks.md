@@ -50,7 +50,7 @@
     - The nine tests listed for task 1 are added.
   - _Requirements: R1.2, R2.1, R2.2, R3.2, R3.3, R4.3, R4.7, R5.4_
 
-- [ ] 2. Read the newest stored scan of a workload, in the list and alone
+- [x] 2. Read the newest stored scan of a workload, in the list and alone
   - Agent: `backend-dev` · Depends on: 1
   - Scope: `src/database/client.rs`
   - Design: "R10 Stored workloads"; "Tests" (row `src/database/client.rs` (task 2))
