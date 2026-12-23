@@ -3,6 +3,7 @@ use warp::filters::cors::cors;
 use warp::http::Method;
 use serde_json::json;
 use std::collections::HashMap;
+use std::future::Future;
 use crate::models::Workload;
 use crate::config::{Settings, DEFAULT_REGISTRY_MAX_PAGES};
 use crate::services::refresh::{RefreshState, RefreshStatus};
@@ -159,9 +160,23 @@ fn load_registry_max_pages() -> usize {
     }
 }
 
+/// Runs `fut` in its own task and waits for it. If the caller's future is
+/// dropped (for example the HTTP client disconnects), only the wait stops:
+/// the work keeps running to the end. A panic in the work becomes `Err`.
+async fn run_detached<F, T>(fut: F) -> Result<T, String>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(fut).await.map_err(|e| e.to_string())
+}
+
 async fn handle_update_workload(workload: Workload) -> Result<impl Reply, Rejection> {
     let max_pages = load_registry_max_pages();
-    match update_single_workload(workload, max_pages).await {
+    let result = run_detached(update_single_workload(workload, max_pages))
+        .await
+        .and_then(|r| r);
+    match result {
         Ok(_) => Ok(warp::reply::json(&json!({ "status": "success" }))),
         Err(e) => {
             log::error!("Failed to update workload: {}", e);
@@ -178,7 +193,12 @@ async fn handle_upgrade_workload(workload: Workload) -> Result<impl Reply, Rejec
         return Ok(warp::reply::json(&error));
     }
 
-    match run_git_operations(workload).await {
+    let result = run_detached(async move {
+        run_git_operations(workload).await.map_err(|e| e.to_string())
+    })
+    .await
+    .and_then(|r| r);
+    match result {
         Ok(_) => Ok(warp::reply::json(&json!({ "status": "success" }))),
         Err(e) => {
             log::error!("Failed to upgrade workload: {}", e);
@@ -268,18 +288,23 @@ async fn handle_ntfy_callback(
                     }
                     workload.latest_version = target_version;
                     let wl = workload.clone();
-                    match run_git_operations(wl.clone()).await {
-                        Ok(_) => {
-                            let _ = notify_commit(&wl).await;
+                    let result = run_detached(async move {
+                        run_git_operations(wl.clone()).await.map_err(|e| e.to_string())?;
+                        let _ = notify_commit(&wl).await;
 
-                            if let Ok(settings) = Settings::new() {
-                                if let Some(ref notifications) = settings.notifications {
-                                    if let Some(ref ntfy) = notifications.ntfy {
-                                        schedule_rescan(wl.clone(), &ntfy.auto_rescan_delay, settings.system.registry_max_pages).await;
-                                    }
+                        if let Ok(settings) = Settings::new() {
+                            if let Some(ref notifications) = settings.notifications {
+                                if let Some(ref ntfy) = notifications.ntfy {
+                                    schedule_rescan(wl.clone(), &ntfy.auto_rescan_delay, settings.system.registry_max_pages).await;
                                 }
                             }
-
+                        }
+                        Ok::<(), String>(())
+                    })
+                    .await
+                    .and_then(|r| r);
+                    match result {
+                        Ok(_) => {
                             Ok(warp::reply::with_status(
                                 format!("Upgrade initiated for {}", name),
                                 warp::http::StatusCode::OK,
@@ -318,6 +343,39 @@ mod tests {
 
     fn list_route() -> impl Filter<Extract = (&'static str,), Error = Rejection> + Clone {
         workloads_list_path().map(|| "list")
+    }
+
+    #[tokio::test]
+    async fn detached_work_finishes_after_caller_is_dropped() {
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<u32>();
+        let caller = tokio::spawn(run_detached(async move {
+            let _ = go_rx.await;
+            let _ = done_tx.send(7);
+            7u32
+        }));
+        // Let the caller start and spawn the work, then drop the caller.
+        tokio::task::yield_now().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        go_tx.send(()).unwrap();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("work did not finish")
+            .expect("work was dropped");
+        assert_eq!(done, 7);
+    }
+
+    #[tokio::test]
+    async fn detached_work_returns_its_value() {
+        assert_eq!(run_detached(async { 3u8 }).await, Ok(3));
+    }
+
+    #[tokio::test]
+    async fn detached_panic_becomes_err() {
+        let result: Result<(), String> = run_detached(async { panic!("fake work failed") }).await;
+        let err = result.unwrap_err();
+        assert!(err.contains("panic"), "unexpected error: {err}");
     }
 
     #[tokio::test]
