@@ -87,7 +87,8 @@ SlackWatch is designed to be highly configurable to fit your specific needs. You
 ```toml
 [system]
 schedule = "0 0 9-22/2 * * *"
-data_dir = "/app/slackwatch/data"
+data_dir = "/app/data"
+# The database is <data_dir>/data.db. Keep data_dir on a persistent volume.
 
 [notifications.ntfy]
 url = "http://localhost:9090"

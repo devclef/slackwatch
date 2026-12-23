@@ -20,7 +20,7 @@ Slackwatch supports configuration via a TOML file. The default location is `~/.s
 ```toml
 [system]
 schedule = "0 0 9-22/2 * * *"
-data_dir = "/app/slackwatch/data"
+data_dir = "/app/data"
 registry_max_pages = 500
 auto_upgrade_enabled = true
 digest_check_enabled = true
@@ -57,9 +57,15 @@ The status is JSON:
 --- 
 
 #### data_dir
-default: `~/.slackwatch/data`
+default: `/app/data`
 
-description: The `data_dir` is the directory where slackwatch stores its data. This includes the state of the last run, and any other data that slackwatch needs to persist.
+description: The `data_dir` is the directory where slackwatch stores its data. The database is `<data_dir>/data.db`. SlackWatch creates the directory at startup if it is missing.
+
+Put `data_dir` on a persistent volume, or the database is lost when the pod restarts. The Helm chart mounts its volume at `/app/data` when persistence is on (see [Installation](installation.md)).
+
+If the directory cannot be created or written to, SlackWatch logs a warning and uses `data.db` in the working directory instead. So an old value such as `/app/slackwatch/data` still starts, but the data is lost on restart.
+
+When `<data_dir>/data.db` does not exist yet and a `data.db` is in the working directory, SlackWatch copies that file over once at startup. The old file is left in place.
 
 ---
 
@@ -256,7 +262,7 @@ description: The email to use when syncing changes.
 ```toml
 [system]
 schedule = "0 0 9-22/2 * * *"
-data_dir = "/app/slackwatch/data"
+data_dir = "/app/data"
 
 [notifications.ntfy]
 url = "http://localhost:9090"
