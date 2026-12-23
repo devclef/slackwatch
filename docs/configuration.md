@@ -51,14 +51,14 @@ description: The maximum number of `tags/list` pages to fetch per image before a
 #### auto_upgrade_enabled
 default: `true`
 
-description: Global switch for [annotation-driven auto-upgrades](workload_annotations.md#slackwatchautoupgrade). Auto-upgrades only happen for workloads with a `slackwatch.autoupgrade` annotation; set this to `false` to pause all of them without editing annotations. Overridable via `SLACKWATCH_SYSTEM.AUTO_UPGRADE_ENABLED`.
+description: Global switch for [annotation-driven auto-upgrades](workload_annotations.md#slackwatchautoupgrade). Auto-upgrades only happen for workloads with a `slackwatch.autoupgrade` annotation or `slackwatch.digest: "upgrade"`; set this to `false` to pause all of them without editing annotations. It also pauses the commits of `slackwatch.digest: "upgrade"`; rebuild notifications continue. Overridable via `SLACKWATCH_SYSTEM.AUTO_UPGRADE_ENABLED`.
 
 ---
 
 #### digest_check_enabled
 default: `true`
 
-description: Global switch for the [same-tag rebuild check](workload_annotations.md#slackwatchdigest). When `true`, slackwatch compares the registry digest behind each watched tag with the digest it recorded on previous scans and notifies when the tag points to a new build. Set this to `false` to pause all digest checks: no digest is looked up, no observation is stored, and no digest notification is sent. A workload can still opt out on its own with the `slackwatch.digest` annotation. Overridable via `SLACKWATCH_SYSTEM.DIGEST_CHECK_ENABLED`.
+description: Global switch for the [same-tag rebuild check](workload_annotations.md#slackwatchdigest). When `true`, slackwatch compares the registry digest behind each watched tag with the digest it recorded on previous scans and notifies when the tag points to a new build. Set this to `false` to pause all digest checks: no digest is looked up, no observation is stored, no digest notification is sent, and no rebuilt image is auto-upgraded. A workload can still opt out on its own with the `slackwatch.digest` annotation. Overridable via `SLACKWATCH_SYSTEM.DIGEST_CHECK_ENABLED`.
 
 ---
 

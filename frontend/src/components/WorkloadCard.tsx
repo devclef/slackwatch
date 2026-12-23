@@ -63,6 +63,9 @@ return (
       {workload.auto_upgrade && (
         <div className="auto-upgrade-policy">Auto-upgrade: {workload.auto_upgrade}</div>
       )}
+      {workload.digest_policy?.trim().toLowerCase() === 'upgrade' && (
+        <div className="auto-upgrade-policy">Auto-upgrade: on rebuild</div>
+      )}
        {workload.scan_exhausted === 'true' && (
          <div className="scan-exhausted">Scan Exhausted</div>
        )}

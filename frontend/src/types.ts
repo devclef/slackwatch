@@ -13,6 +13,7 @@ export interface Workload {
    running_digest?: string | null;
    digest_status?: 'Unknown' | 'Unchanged' | 'Changed';
    digest_changed_at?: string | null;
+   digest_policy?: string | null;
 }
 
 export interface Settings {

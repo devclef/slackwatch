@@ -58,6 +58,13 @@ pub fn short_digest(digest: &str) -> &str {
     &rest[..end]
 }
 
+/// Whether `digest` is `sha256:` followed by exactly 64 ASCII hex digits.
+pub fn is_sha256_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Workload {
     pub name: String,
@@ -89,7 +96,7 @@ pub struct Workload {
     /// RFC 3339 time at which the current digest change was observed.
     #[serde(default)]
     pub digest_changed_at: Option<String>,
-    /// Raw `slackwatch.digest` annotation. Not stored in SQLite.
+    /// Raw `slackwatch.digest` annotation (`notify`, `upgrade`, `off`).
     #[serde(default)]
     pub digest_policy: Option<String>,
 }
@@ -111,6 +118,23 @@ pub struct ApiResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_digest_needs_prefix_and_64_hex() {
+        let hex = "0123456789abcdef".repeat(4);
+        assert!(is_sha256_digest(&format!("sha256:{hex}")));
+        for bad in [
+            String::new(),
+            hex.clone(),
+            format!("sha512:{hex}"),
+            format!("sha256:{}", &hex[1..]),
+            format!("sha256:{hex}0"),
+            format!("sha256:{}g", &hex[1..]),
+            format!("sha256:{hex}\n"),
+        ] {
+            assert!(!is_sha256_digest(&bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn workload_without_auto_upgrade_field_still_deserializes() {
