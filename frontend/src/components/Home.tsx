@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Workload, RefreshStatus } from '../types';
+import { Workload, RefreshStatus, PollOverrides } from '../types';
 import { api } from '../api';
 import { WorkloadCard } from './WorkloadCard';
 import { SystemInfoCard } from './SystemInfoCard';
@@ -16,6 +16,7 @@ export const Home: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [scan, setScan] = useState<RefreshStatus | null>(null);
+  const [pollOverrides, setPollOverrides] = useState<PollOverrides | null>(null);
 
   const fetchWorkloads = async () => {
     setIsLoading(true);
@@ -31,8 +32,22 @@ export const Home: React.FC = () => {
     }
   };
 
+  // Kept apart from the workload list: a failure here only hides the polling controls.
+  const fetchPollOverrides = async () => {
+    try {
+      setPollOverrides((await api.getPollOverrides()) ?? null);
+    } catch (err) {
+      console.error(err);
+      setPollOverrides(null);
+    }
+  };
+
   useEffect(() => {
     fetchWorkloads();
+  }, []);
+
+  useEffect(() => {
+    fetchPollOverrides();
   }, []);
 
   useEffect(() => {
@@ -95,6 +110,14 @@ export const Home: React.FC = () => {
     );
   }
 
+  const pollingFor = (workload: Workload) => {
+    if (!pollOverrides) return undefined;
+    const { overrides, ...limits } = pollOverrides;
+    const override =
+      overrides.find((o) => o.name === workload.name && o.namespace === workload.namespace) ?? null;
+    return { override, limits, onChange: fetchPollOverrides };
+  };
+
   return (
     <div className="workloads-page">
       {banner}
@@ -105,6 +128,7 @@ export const Home: React.FC = () => {
           key={index}
           workload={workload}
           onUpdate={fetchWorkloads}
+          polling={pollingFor(workload)}
         />
       ))}
     </div>

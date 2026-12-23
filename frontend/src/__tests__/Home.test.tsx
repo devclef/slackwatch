@@ -26,6 +26,7 @@ vi.mock('../api', () => ({
     getRefreshStatus: vi.fn(),
     getSettings: vi.fn(),
     getNextScheduleTime: vi.fn(),
+    getPollOverrides: vi.fn(),
   },
 }));
 
@@ -300,5 +301,66 @@ describe('Home component', () => {
       await vi.advanceTimersByTimeAsync(HOME_SCAN_POLL_INTERVAL_MS * 3);
     });
     expect(mockedApi.getRefreshStatus).toHaveBeenCalledTimes(1);
+  });
+
+  const fakeLimits = {
+    enabled: true,
+    min_minutes: 1,
+    max_minutes: 1440,
+    default_expiry_hours: 12,
+    min_expiry_hours: 1,
+    max_expiry_hours: 168,
+  };
+
+  it('passes each card its polling override', async () => {
+    mockedApi.getAllWorkloads.mockResolvedValue([
+      { ...fakeWorkload('home-poll-a'), namespace: 'ns-a' },
+      { ...fakeWorkload('home-poll-a'), namespace: 'ns-b' },
+    ]);
+    mockedApi.getPollOverrides.mockResolvedValue({
+      ...fakeLimits,
+      overrides: [
+        {
+          name: 'home-poll-a',
+          namespace: 'ns-a',
+          interval_minutes: 15,
+          expires_at: null,
+          created_at: '2026-12-23T10:00:00Z',
+          updated_at: '2026-12-23T10:00:00Z',
+          last_polled_at: null,
+          last_error: null,
+        },
+      ],
+    });
+
+    const { container } = render(<Home />);
+
+    await waitFor(() => {
+      expect(container.querySelectorAll('.poll-override')).toHaveLength(2);
+    });
+    expect(mockedApi.getPollOverrides).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByText('Polling every 15 min')).toHaveLength(1);
+    expect(screen.getAllByText('Polling: default schedule')).toHaveLength(1);
+
+    const cards = container.querySelectorAll('.poll-override');
+    expect(cards[0]).toHaveTextContent('Polling every 15 min');
+    expect(cards[1]).toHaveTextContent('Polling: default schedule');
+  });
+
+  it('renders cards without polling controls when overrides fail to load', async () => {
+    console.error = vi.fn();
+    mockedApi.getAllWorkloads.mockResolvedValue([fakeWorkload('home-poll-fail')]);
+    mockedApi.getPollOverrides.mockRejectedValue(new Error('overrides down'));
+
+    const { container } = render(<Home />);
+
+    await waitFor(() => {
+      expect(screen.getByText('home-poll-fail')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(mockedApi.getPollOverrides).toHaveBeenCalledTimes(1);
+    });
+    expect(container.querySelector('.poll-override')).toBeNull();
+    expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
   });
 });
