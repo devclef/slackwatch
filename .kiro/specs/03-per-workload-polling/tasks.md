@@ -78,7 +78,7 @@
     - The test listed for `src/config.rs` and the twenty-three listed for `src/services/poll_override.rs` are added.
   - _Requirements: R1.1, R4.1, R4.2, R4.3, R4.4, R5.2, R5.3, R5.4, R7.1, R7.3, R8.2, R8.4_
 
-- [ ] 4. Scan one workload for an override poll without repeating notifications
+- [x] 4. Scan one workload for an override poll without repeating notifications
   - Agent: `backend-dev` · Depends on: 2
   - Scope: `src/services/workloads.rs`
   - Design: "R5–R6 The single-workload scan"; "Tests" (row `src/services/workloads.rs`)
