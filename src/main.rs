@@ -28,7 +28,8 @@ async fn main() {
     log::info!("Starting up");
     log::info!("Loading configuration {:?}", settings);
 
-    use crate::database::client::create_table_if_not_exist;
+    use crate::database::client::{create_table_if_not_exist, init_db_path};
+    init_db_path(&settings.system.data_dir);
     create_table_if_not_exist().unwrap();
 
     // Start the scheduler in a separate task

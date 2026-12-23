@@ -1,9 +1,73 @@
 use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Error, OptionalExtension, Result, ToSql};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const DB_FILE: &str = "data.db";
+
+/// Database path chosen once at startup by `init_db_path`.
+static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Resolve the database location under `data_dir`, creating the directory.
+///
+/// Falls back to `data.db` in `cwd_fallback` when `data_dir` cannot be
+/// created or written to. When the database moves to a new location that is
+/// still empty, an existing `data.db` from `cwd_fallback` is copied over.
+pub fn resolve_db_path(data_dir: &Path, cwd_fallback: &Path) -> PathBuf {
+    let fallback = cwd_fallback.join(DB_FILE);
+    if let Err(err) = check_writable(data_dir) {
+        log::warn!(
+            "Data directory {} is not usable ({}); using {} instead",
+            data_dir.display(),
+            err,
+            fallback.display()
+        );
+        return fallback;
+    }
+    let path = data_dir.join(DB_FILE);
+    if path != fallback && !path.exists() && fallback.is_file() {
+        match fs::copy(&fallback, &path) {
+            Ok(_) => log::info!("Copied database {} to {}", fallback.display(), path.display()),
+            Err(err) => log::warn!(
+                "Failed to copy database {} to {}: {}",
+                fallback.display(),
+                path.display(),
+                err
+            ),
+        }
+    }
+    path
+}
+
+fn check_writable(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let probe = dir.join(".slackwatch-write-probe");
+    fs::write(&probe, b"")?;
+    fs::remove_file(&probe)
+}
+
+/// Pick the database path from `data_dir`. Call once at startup.
+pub fn init_db_path(data_dir: impl AsRef<Path>) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let path = resolve_db_path(data_dir.as_ref(), &cwd);
+    log::info!("Using database {}", path.display());
+    if DB_PATH.set(path).is_err() {
+        log::warn!("Database path was already set; keeping the first one");
+    }
+}
+
+fn db_path() -> &'static Path {
+    DB_PATH.get().map(PathBuf::as_path).unwrap_or(Path::new(DB_FILE))
+}
+
+fn open() -> Result<Connection> {
+    Connection::open(db_path())
+}
 
 pub fn create_table_if_not_exist() -> Result<()> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     create_tables(&conn)
 }
 
@@ -85,7 +149,7 @@ pub fn latest_digest_observation(
     namespace: &str,
     image: &str,
 ) -> Result<Option<DigestObservation>> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     latest_digest_observation_with(&conn, name, namespace, image)
 }
 
@@ -120,7 +184,7 @@ pub fn record_digest_observation(
     image: &str,
     observation: &DigestObservation,
 ) -> Result<()> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     record_digest_observation_with(&conn, name, namespace, image, observation)
 }
 
@@ -193,7 +257,7 @@ fn workload_from_row(row: &rusqlite::Row<'_>) -> Result<Workload> {
 }
 
 pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     return_workload_with(&conn, &name, &namespace)
 }
 
@@ -208,7 +272,7 @@ fn return_workload_with(conn: &Connection, name: &str, namespace: &str) -> Resul
 }
 
 pub fn return_all_workloads() -> Result<Vec<Workload>> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     return_all_workloads_with(&conn)
 }
 
@@ -265,7 +329,7 @@ impl FromSql for UpdateStatus {
 }
 
 pub fn get_latest_scan_id() -> std::result::Result<i32, Error> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     let mut stmt = conn.prepare("SELECT MAX(scan_id) FROM workloads")?;
     let mut scan_id_iter = stmt.query_map([], |row| row.get(0))?;
 
@@ -276,7 +340,7 @@ pub fn get_latest_scan_id() -> std::result::Result<i32, Error> {
 }
 
 pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     insert_workload_with(&conn, workload, scan_id)
 }
 
@@ -324,7 +388,7 @@ pub fn record_auto_upgrade(
     status: &str,
     error: Option<&str>,
 ) -> Result<()> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     record_auto_upgrade_with(&conn, workload, to_version, status, error)
 }
 
@@ -355,7 +419,7 @@ fn record_auto_upgrade_with(
 /// workload. Used to avoid re-committing the same tag while the GitOps tool
 /// has not rolled it out yet, and to respect deliberate rollbacks.
 pub fn auto_upgrade_already_applied(name: &str, namespace: &str, to_version: &str) -> Result<bool> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     auto_upgrade_already_applied_with(&conn, name, namespace, to_version)
 }
 
@@ -376,7 +440,7 @@ fn auto_upgrade_already_applied_with(
 /// The image of the newest successful digest upgrade of this workload whose
 /// image starts with `prefix` (`<repository>:<tag>@`).
 pub fn last_applied_image(name: &str, namespace: &str, prefix: &str) -> Result<Option<String>> {
-    let conn = Connection::open("data.db")?;
+    let conn = open()?;
     last_applied_image_with(&conn, name, namespace, prefix)
 }
 
@@ -401,6 +465,60 @@ fn last_applied_image_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_db_path_creates_missing_nested_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let data_dir = tmp.path().join("a").join("b").join("data");
+        let path = resolve_db_path(&data_dir, &cwd);
+        assert!(data_dir.is_dir());
+        assert_eq!(path, data_dir.join("data.db"));
+    }
+
+    #[test]
+    fn resolve_db_path_falls_back_when_parent_is_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, b"not a dir").unwrap();
+        let path = resolve_db_path(&blocker.join("data"), &cwd);
+        assert_eq!(path, cwd.join("data.db"));
+    }
+
+    #[test]
+    fn resolve_db_path_copies_old_db_only_when_new_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(cwd.join("data.db"), b"old").unwrap();
+
+        let fresh = tmp.path().join("fresh");
+        let path = resolve_db_path(&fresh, &cwd);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        let existing = tmp.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("data.db"), b"new").unwrap();
+        let path = resolve_db_path(&existing, &cwd);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn rows_survive_reopening_resolved_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = resolve_db_path(&tmp.path().join("data"), &tmp.path().join("cwd"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            create_tables(&conn).unwrap();
+            insert_workload_with(&conn, &workload(), 1).unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM workloads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn digest_policy_round_trips_through_insert() {
