@@ -239,3 +239,20 @@ button:disabled {
     opacity: 0.5;
     cursor: not-allowed;
 }
+
+.poll-override { margin-top: 6px; }
+.poll-override button { margin-left: 8px; }
+.poll-override select, .poll-override input { margin-left: 8px; }
+.poll-override-active {
+    display: inline-block;
+    color: #0d47a1;
+    background-color: #e3f2fd;
+    border: 1px solid #2196f3;
+    padding: 2px 8px;
+    border-radius: 4px;
+}
+.poll-override-expiry, .poll-override-last, .poll-override-paused, .poll-override-hint {
+    margin-left: 8px;
+    color: #555;
+}
+.poll-override-error, .poll-override-last-error { color: #b71c1c; }
