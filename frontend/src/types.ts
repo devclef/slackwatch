@@ -41,3 +41,27 @@ export interface RefreshStatus {
   finished_at: string | null;
   error: string | null;
 }
+
+/** A per-workload polling interval, from /api/poll-overrides. */
+export interface PollOverride {
+  name: string;
+  namespace: string;
+  interval_minutes: number;
+  /** RFC 3339; null for no expiry. */
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+  last_polled_at: string | null;
+  last_error: string | null;
+}
+
+/** GET /api/poll-overrides. */
+export interface PollOverrides {
+  enabled: boolean;
+  min_minutes: number;
+  max_minutes: number;
+  default_expiry_hours: number;
+  min_expiry_hours: number;
+  max_expiry_hours: number;
+  overrides: PollOverride[];
+}

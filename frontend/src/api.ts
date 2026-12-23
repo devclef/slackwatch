@@ -1,7 +1,11 @@
 import axios from 'axios';
-import { Workload, Settings, RefreshStatus } from './types';
+import { Workload, Settings, RefreshStatus, PollOverride, PollOverrides } from './types';
 
 const API_URL = '/api';
+
+/** The URL of one workload's poll override. */
+const pollOverrideUrl = (namespace: string, name: string): string =>
+  `${API_URL}/poll-overrides/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`;
 
 /**
  * Returns the API's message when `body` is an `{error: string}` object
@@ -80,6 +84,43 @@ export const api = {
     const data = await request(() => axios.get(`${API_URL}/workloads/refresh-all`));
     throwIfErrorBody(data);
     return data as RefreshStatus;
+  },
+
+  // Poll overrides
+  /** The polling switch, the allowed ranges and every override that has not expired. */
+  getPollOverrides: async (): Promise<PollOverrides> => {
+    const data = await request(() => axios.get(`${API_URL}/poll-overrides`));
+    throwIfErrorBody(data);
+    if (
+      data === null ||
+      typeof data !== 'object' ||
+      !Array.isArray((data as Record<string, unknown>).overrides)
+    ) {
+      throw new Error('Unexpected response from /api/poll-overrides');
+    }
+    return data as PollOverrides;
+  },
+
+  /** Creates or changes the override of one workload and returns it. `null` hours means no expiry. */
+  setPollOverride: async (
+    namespace: string,
+    name: string,
+    intervalMinutes: number,
+    expiresInHours: number | null,
+  ): Promise<PollOverride> => {
+    const data = await request(() =>
+      axios.put(pollOverrideUrl(namespace, name), {
+        interval_minutes: intervalMinutes,
+        expires_in_hours: expiresInHours,
+      }),
+    );
+    throwIfErrorBody(data);
+    return data as PollOverride;
+  },
+
+  /** Removes the override of one workload; succeeds when there was none. */
+  removePollOverride: async (namespace: string, name: string): Promise<void> => {
+    await request(() => axios.delete(pollOverrideUrl(namespace, name)));
   },
 
   // Settings
