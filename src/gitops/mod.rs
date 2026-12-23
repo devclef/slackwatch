@@ -953,35 +953,86 @@ spec:
         assert_eq!(commit.message().unwrap(), "msg");
     }
 
+    /// A bare repo on branch `main` with one commit holding `contents` at
+    /// `apps/app/a.yaml`, the dir `manifest_dir` picks for `upgrade_workload`.
+    fn bare_remote(dir: &Path, contents: &str) -> Repository {
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.bare(true).initial_head("main");
+        let repo = Repository::init_opts(dir, &opts).unwrap();
+        {
+            let mut oid = repo.blob(contents.as_bytes()).unwrap();
+            let mut mode = 0o100644;
+            for name in ["a.yaml", "app", "apps"] {
+                let mut builder = repo.treebuilder(None).unwrap();
+                builder.insert(name, oid, mode).unwrap();
+                oid = builder.write().unwrap();
+                mode = 0o040000;
+            }
+            let tree = repo.find_tree(oid).unwrap();
+            let sig = Signature::now("Test", "test@example.invalid").unwrap();
+            repo.commit(Some("refs/heads/main"), &sig, &sig, "initial", &tree, &[]).unwrap();
+        }
+        repo
+    }
+
+    fn remote_main(remote: &Repository) -> git2::Oid {
+        remote.refname_to_id("refs/heads/main").unwrap()
+    }
+
+    /// Run the version upgrade against a bare remote holding `contents`.
+    /// Returns the remote, its `main` before the run, and the result.
+    fn upgrade_against_remote(
+        contents: &str,
+        workload: &Workload,
+    ) -> (tempfile::TempDir, Repository, git2::Oid, Result<bool, String>) {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = bare_remote(remote_dir.path(), contents);
+        let before = remote_main(&remote);
+        let clone_dir = tempfile::tempdir().unwrap();
+        let local_path = clone_dir.path().join("clone");
+        let url = remote_dir.path().to_str().unwrap().to_string();
+        let result = push_version_upgrade(&url, &local_path, &test_config(), workload)
+            .map_err(|e| e.to_string());
+        (remote_dir, remote, before, result)
+    }
+
     #[test]
     fn version_upgrade_fails_when_no_manifest_matches() {
-        let temp = tempfile::tempdir().unwrap();
-        let other = manifest("Deployment", "org/other:1.0.0");
-        let repo = init_repo(temp.path(), &[("apps/app/a.yaml", &other)]);
-        let before = head_id(&repo);
         let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+        let other = manifest("Deployment", "org/other:1.0.0");
 
-        let err = push_version_upgrade("unused", temp.path(), &test_config(), &workload)
-            .unwrap_err()
-            .to_string();
+        let (_dir, remote, before, result) = upgrade_against_remote(&other, &workload);
 
+        let err = result.unwrap_err();
         assert_eq!(err, "no Deployment, StatefulSet or Helm values in apps/app use org/app");
-        assert_eq!(head_id(&repo), before);
-        assert_eq!(fs::read_to_string(temp.path().join("apps/app/a.yaml")).unwrap(), other);
+        assert_eq!(remote_main(&remote), before);
     }
 
     #[test]
     fn version_upgrade_skips_when_already_on_target() {
-        let temp = tempfile::tempdir().unwrap();
-        let current = manifest("StatefulSet", "org/app:1.1.0");
-        let repo = init_repo(temp.path(), &[("apps/app/a.yaml", &current)]);
-        let before = head_id(&repo);
         let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+        let current = manifest("StatefulSet", "org/app:1.1.0");
 
-        let pushed = push_version_upgrade("unused", temp.path(), &test_config(), &workload).unwrap();
+        let (_dir, remote, before, result) = upgrade_against_remote(&current, &workload);
 
-        assert!(!pushed);
-        assert_eq!(head_id(&repo), before);
-        assert_eq!(fs::read_to_string(temp.path().join("apps/app/a.yaml")).unwrap(), current);
+        assert_eq!(result, Ok(false));
+        assert_eq!(remote_main(&remote), before);
+    }
+
+    #[test]
+    fn version_upgrade_pushes_one_commit_with_the_new_image() {
+        let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+        let old = manifest("Deployment", "org/app:1.0.0");
+
+        let (_dir, remote, before, result) = upgrade_against_remote(&old, &workload);
+
+        assert_eq!(result, Ok(true));
+        let head = remote.find_commit(remote_main(&remote)).unwrap();
+        assert_eq!(head.parent_ids().collect::<Vec<_>>(), vec![before]);
+        assert_eq!(head.message().unwrap(), "upgrade");
+        let entry = head.tree().unwrap().get_path(Path::new("apps/app/a.yaml")).unwrap();
+        let blob = remote.find_blob(entry.id()).unwrap();
+        let content = std::str::from_utf8(blob.content()).unwrap();
+        assert!(content.contains("image: org/app:1.1.0\n"), "{content}");
     }
 }
