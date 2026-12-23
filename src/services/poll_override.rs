@@ -4,8 +4,11 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::config::Settings;
+use crate::config::{Settings, DEFAULT_REGISTRY_MAX_PAGES};
+use crate::database::client;
 use crate::models::PollOverride;
+use crate::services::refresh::RefreshState;
+use crate::services::workloads::poll_single_workload;
 
 pub const MIN_INTERVAL_MINUTES: u32 = 1;
 pub const MAX_INTERVAL_MINUTES: u32 = 1440;
@@ -208,6 +211,96 @@ pub(crate) async fn run_due<P, Fut, S, R>(
             log::warn!("Poll of {}/{} failed: {}", o.namespace, o.name, e);
         }
         record(&o, err);
+    }
+}
+
+/// The per-image tag page budget, or the default when settings cannot load.
+fn registry_max_pages() -> usize {
+    match Settings::new() {
+        Ok(settings) => settings.system.registry_max_pages,
+        Err(e) => {
+            log::warn!("Failed to load settings; using default registry_max_pages: {}", e);
+            DEFAULT_REGISTRY_MAX_PAGES
+        }
+    }
+}
+
+/// One poller tick. Never panics; every failure is logged.
+async fn poll_tick() {
+    let now = Utc::now();
+    let overrides = match client::list_poll_overrides() {
+        Ok(list) => list,
+        Err(e) => {
+            log::error!("Could not read polling overrides: {}", e);
+            return;
+        }
+    };
+
+    // Expiry runs whatever the switch says (R4.6).
+    for o in expired_overrides(&overrides, now) {
+        let Some(expires_at) = o.expires_at.as_deref() else {
+            continue;
+        };
+        match client::delete_expired_poll_override(&o.name, &o.namespace, expires_at) {
+            Ok(true) => log::info!(
+                "Polling override for {}/{} expired; back to the default schedule",
+                o.namespace,
+                o.name
+            ),
+            Ok(false) => {}
+            Err(e) => log::error!(
+                "Could not remove expired polling override for {}/{}: {}",
+                o.namespace,
+                o.name,
+                e
+            ),
+        }
+    }
+
+    if !poll_overrides_enabled() {
+        return;
+    }
+
+    let due = due_overrides(&overrides, now, RefreshState::global().status().running);
+    if due.is_empty() {
+        return;
+    }
+
+    let max_pages = registry_max_pages();
+    run_due(
+        due,
+        move |o: PollOverride| async move {
+            poll_single_workload(&o.name, &o.namespace, max_pages).await
+        },
+        || RefreshState::global().status().running,
+        |o: &PollOverride, error: Option<String>| {
+            // The finish time is read after the poll (R5.2).
+            let finished = Utc::now().to_rfc3339();
+            if let Err(e) =
+                client::mark_poll_override_polled(&o.name, &o.namespace, &finished, error.as_deref())
+            {
+                log::error!(
+                    "Could not record poll of {}/{}: {}",
+                    o.namespace,
+                    o.name,
+                    e
+                );
+            }
+        },
+    )
+    .await;
+}
+
+/// Runs forever, one `poll_tick` every `POLL_TICK`. Spawned by `main`.
+pub async fn run_poll_overrides() {
+    log::info!("Polling override loop started");
+    let mut interval = tokio::time::interval(POLL_TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires at once; wait one POLL_TICK before the first poll.
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        poll_tick().await;
     }
 }
 
