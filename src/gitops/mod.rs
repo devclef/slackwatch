@@ -174,19 +174,23 @@ struct EditCount {
     changed: usize,
 }
 
-fn edit_files(local_path: &Path, workload: &Workload) {
+/// Set `workload`'s image to its `latest_version` in its manifests below
+/// `local_path`. Returns the manifest directory searched and the count.
+fn edit_files(local_path: &Path, workload: &Workload) -> (PathBuf, EditCount) {
     let base_image = extract_base_image(&workload.image);
     let new_image = format!("{}:{}", base_image, workload.latest_version);
     log::info!("Base image: {base_image}");
     log::info!("New image: {new_image}");
-    edit_images(
-        &manifest_dir(local_path, workload),
+    let dir = manifest_dir(local_path, workload);
+    let count = edit_images(
+        &dir,
         &ImageEdit {
             base_image,
             only_tag: None,
             new_image: &new_image,
         },
     );
+    (dir, count)
 }
 
 /// The value of `line` if it is `key: value`, without quotes or a trailing
@@ -366,18 +370,23 @@ fn stage_changes(repo: &Repository) -> Result<(), git2::Error> {
     Ok(())
 }
 
-fn commit_changes<'a>(
+/// Commit the staged index on top of HEAD. `None`, with no commit, when the
+/// index tree is the same as HEAD's tree.
+fn commit_if_changed<'a>(
     repo: &'a Repository,
     message: &str,
     commit_name: &str,
     commit_email: &str,
-) -> Result<Commit<'a>, git2::Error> {
-    let sig = Signature::now(commit_name, commit_email)?;
+) -> Result<Option<Commit<'a>>, git2::Error> {
     let oid = repo.index()?.write_tree()?;
-    let tree = repo.find_tree(oid)?;
     let parent_commit = find_last_commit(repo)?;
+    if parent_commit.tree_id() == oid {
+        return Ok(None);
+    }
+    let sig = Signature::now(commit_name, commit_email)?;
+    let tree = repo.find_tree(oid)?;
     let commit = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[&parent_commit])?;
-    repo.find_commit(commit)
+    repo.find_commit(commit).map(Some)
 }
 
 fn find_last_commit(repo: &Repository) -> Result<Commit<'_>, git2::Error> {
@@ -430,27 +439,67 @@ async fn run_git_operations_internal(
             );
             continue;
         }
-        let commit_name = gitops_config.commit_name;
-        let commit_email = gitops_config.commit_email;
-        let commit_message = gitops_config.commit_message;
-        let repo_url = gitops_config.repository_url;
-        let name = gitops_config.name;
-        let access_token_env_name = gitops_config.access_token_env_name;
-        let access_token = std::env::var(access_token_env_name).unwrap_or_default();
-        let local_path = Path::new("/tmp/repos/").join(name);
-        log::info!("Running git operations for repository: {}", repo_url);
-        log::info!("Local path: {:?}", local_path);
+        let local_path = Path::new("/tmp/repos/").join(&gitops_config.name);
         delete_local_repo()?;
-        let repo = clone_or_open_repo(&repo_url, &local_path, &access_token)?;
-        log::info!("Cloned Repo Complete");
-        edit_files(&local_path, &workload);
-        stage_changes(&repo)?;
-        commit_changes(&repo, &commit_message, &commit_name, &commit_email)?;
-        push_changes(&repo, &access_token)?;
-        notify_commit(&workload).await?;
+        let pushed = push_version_upgrade(
+            &gitops_config.repository_url,
+            &local_path,
+            &gitops_config,
+            &workload,
+        )?;
+        if pushed {
+            notify_commit(&workload).await?;
+        }
     }
 
     Ok(())
+}
+
+/// Clone `repo_url` into `local_path`, set `workload`'s image to its
+/// `latest_version`, and commit and push the change. `Ok(true)` when a commit
+/// was pushed, `Ok(false)` when the manifests already had the image, and an
+/// error when no manifest uses the image.
+fn push_version_upgrade(
+    repo_url: &str,
+    local_path: &Path,
+    config: &GitopsConfig,
+    workload: &Workload,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
+    log::info!("Running git operations for repository: {}", repo_url);
+    log::info!("Local path: {:?}", local_path);
+    let repo = clone_or_open_repo(repo_url, local_path, &access_token)?;
+    log::info!("Cloned Repo Complete");
+
+    let (dir, count) = edit_files(local_path, workload);
+    let base_image = extract_base_image(&workload.image);
+    if count.matched == 0 {
+        let shown = dir.strip_prefix(local_path).unwrap_or(&dir).display();
+        return Err(format!(
+            "no Deployment, StatefulSet or Helm values in {} use {}",
+            shown, base_image
+        )
+        .into());
+    }
+    let new_image = format!("{}:{}", base_image, workload.latest_version);
+    if count.changed == 0 {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
+    }
+
+    stage_changes(&repo)?;
+    let commit = commit_if_changed(
+        &repo,
+        &config.commit_message,
+        &config.commit_name,
+        &config.commit_email,
+    )?;
+    if commit.is_none() {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
+    }
+    push_changes(&repo, &access_token)?;
+    Ok(true)
 }
 
 /// Pin `workload`'s tag to `digest` in its GitOps repository. `Ok(true)` when
@@ -499,7 +548,17 @@ pub async fn run_digest_pin(
     }
 
     stage_changes(&repo)?;
-    commit_changes(&repo, &config.commit_message, &config.commit_name, &config.commit_email)?;
+    let committed = commit_if_changed(
+        &repo,
+        &config.commit_message,
+        &config.commit_name,
+        &config.commit_email,
+    )?
+    .is_some();
+    if !committed {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
+    }
     push_changes(&repo, &access_token)?;
 
     // The commit is pushed: a failed notification must not undo that.
