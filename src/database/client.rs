@@ -1,4 +1,4 @@
-use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
+use crate::models::{DigestObservation, DigestStatus, PollOverride, UpdateStatus, Workload};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Error, OptionalExtension, Result, ToSql};
 use std::fs;
@@ -71,7 +71,7 @@ pub fn create_table_if_not_exist() -> Result<()> {
     create_tables(&conn)
 }
 
-fn create_tables(conn: &Connection) -> Result<()> {
+pub(crate) fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS workloads (
                    id              INTEGER PRIMARY KEY,
@@ -124,6 +124,20 @@ fn create_tables(conn: &Connection) -> Result<()> {
                    previous_digest TEXT,
                    running_digest  TEXT,
                    observed_at     TEXT NOT NULL
+                   )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS poll_overrides (
+                   name             TEXT NOT NULL,
+                   namespace        TEXT NOT NULL,
+                   interval_minutes INTEGER NOT NULL,
+                   expires_at       TEXT,
+                   created_at       TEXT NOT NULL,
+                   updated_at       TEXT NOT NULL,
+                   last_polled_at   TEXT,
+                   last_error       TEXT,
+                   PRIMARY KEY (name, namespace)
                    )",
         [],
     )?;
@@ -344,7 +358,7 @@ pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
     insert_workload_with(&conn, workload, scan_id)
 }
 
-fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
+pub(crate) fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
     //get scan_id
     conn.execute(
          "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade, running_digest, registry_digest, digest_status, digest_changed_at, digest_policy)
@@ -462,9 +476,274 @@ fn last_applied_image_with(
     .optional()
 }
 
+fn poll_override_from_row(row: &rusqlite::Row<'_>) -> Result<PollOverride> {
+    Ok(PollOverride {
+        name: row.get(0)?,
+        namespace: row.get(1)?,
+        // A stored value that does not fit is IntegralValueOutOfRange, not a panic.
+        interval_minutes: row.get::<_, u32>(2)?,
+        expires_at: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        last_polled_at: row.get(6)?,
+        last_error: row.get(7)?,
+    })
+}
+
+/// Every stored override, expired or not, ordered by namespace, then name.
+pub fn list_poll_overrides() -> Result<Vec<PollOverride>> {
+    let conn = open()?;
+    list_poll_overrides_with(&conn)
+}
+
+pub(crate) fn list_poll_overrides_with(conn: &Connection) -> Result<Vec<PollOverride>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, namespace, interval_minutes, expires_at, created_at, updated_at,
+                   last_polled_at, last_error
+                   FROM poll_overrides ORDER BY namespace, name",
+    )?;
+    let rows = stmt.query_map([], poll_override_from_row)?;
+    rows.collect()
+}
+
+/// Create the override, or change its interval and expiry. Either way the
+/// last poll and the last error are cleared, so the next tick polls it
+/// (R1.5, R2.2). Returns the stored row.
+pub(crate) fn upsert_poll_override_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    interval_minutes: u32,
+    expires_at: Option<&str>,
+    now: &str,
+) -> Result<PollOverride> {
+    conn.execute(
+        "INSERT INTO poll_overrides
+                   (name, namespace, interval_minutes, expires_at, created_at, updated_at,
+                    last_polled_at, last_error)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL, NULL)
+                   ON CONFLICT(name, namespace) DO UPDATE SET
+                   interval_minutes = excluded.interval_minutes,
+                   expires_at       = excluded.expires_at,
+                   updated_at       = excluded.updated_at,
+                   last_polled_at   = NULL,
+                   last_error       = NULL",
+        rusqlite::params![name, namespace, interval_minutes, expires_at, now],
+    )?;
+    conn.query_row(
+        "SELECT name, namespace, interval_minutes, expires_at, created_at, updated_at,
+                   last_polled_at, last_error
+                   FROM poll_overrides WHERE name = ?1 AND namespace = ?2",
+        rusqlite::params![name, namespace],
+        poll_override_from_row,
+    )
+}
+
+/// Remove the override. `true` when a row was deleted.
+pub(crate) fn delete_poll_override_with(conn: &Connection, name: &str, namespace: &str) -> Result<bool> {
+    conn.execute(
+        "DELETE FROM poll_overrides WHERE name = ?1 AND namespace = ?2",
+        rusqlite::params![name, namespace],
+    )
+    .map(|n| n > 0)
+}
+
+/// Remove the override only if its expiry is still `expires_at`, so an
+/// override the user saved again meanwhile is kept (R4.7). `true` when a row
+/// was deleted.
+pub fn delete_expired_poll_override(name: &str, namespace: &str, expires_at: &str) -> Result<bool> {
+    let conn = open()?;
+    delete_expired_poll_override_with(&conn, name, namespace, expires_at)
+}
+
+fn delete_expired_poll_override_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    expires_at: &str,
+) -> Result<bool> {
+    conn.execute(
+        "DELETE FROM poll_overrides WHERE name = ?1 AND namespace = ?2 AND expires_at = ?3",
+        rusqlite::params![name, namespace, expires_at],
+    )
+    .map(|n| n > 0)
+}
+
+/// Record that an override poll finished at `at`, with its error or `None`.
+/// Changes nothing when the override was removed meanwhile (R3.3).
+pub fn mark_poll_override_polled(name: &str, namespace: &str, at: &str, error: Option<&str>) -> Result<()> {
+    let conn = open()?;
+    mark_poll_override_polled_with(&conn, name, namespace, at, error)
+}
+
+fn mark_poll_override_polled_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    at: &str,
+    error: Option<&str>,
+) -> Result<()> {
+    // An UPDATE, never an upsert: a late poll must not bring a removed override back.
+    conn.execute(
+        "UPDATE poll_overrides SET last_polled_at = ?3, last_error = ?4
+                   WHERE name = ?1 AND namespace = ?2",
+        rusqlite::params![name, namespace, at, error],
+    )
+    .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const T0: &str = "2026-01-01T10:00:00+00:00";
+    const T1: &str = "2026-01-01T11:00:00+00:00";
+    const EXP0: &str = "2026-01-01T22:00:00+00:00";
+    const EXP1: &str = "2026-01-01T23:00:00+00:00";
+
+    fn poll_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn poll_override_upsert_creates_then_changes_interval_and_expiry() {
+        let conn = poll_db();
+        let created = upsert_poll_override_with(&conn, "app", "dev", 5, Some(EXP0), T0).unwrap();
+        assert_eq!(
+            created,
+            PollOverride {
+                name: "app".to_string(),
+                namespace: "dev".to_string(),
+                interval_minutes: 5,
+                expires_at: Some(EXP0.to_string()),
+                created_at: T0.to_string(),
+                updated_at: T0.to_string(),
+                last_polled_at: None,
+                last_error: None,
+            }
+        );
+
+        let changed = upsert_poll_override_with(&conn, "app", "dev", 30, Some(EXP1), T1).unwrap();
+        assert_eq!(changed.interval_minutes, 30);
+        assert_eq!(changed.expires_at.as_deref(), Some(EXP1));
+        assert_eq!(changed.created_at, T0);
+        assert_eq!(changed.updated_at, T1);
+        assert_eq!(list_poll_overrides_with(&conn).unwrap(), vec![changed]);
+    }
+
+    #[test]
+    fn poll_override_upsert_clears_last_poll_and_error() {
+        let conn = poll_db();
+        upsert_poll_override_with(&conn, "app", "dev", 5, Some(EXP0), T0).unwrap();
+        mark_poll_override_polled_with(&conn, "app", "dev", T0, Some("registry down")).unwrap();
+        let stored = &list_poll_overrides_with(&conn).unwrap()[0];
+        assert_eq!(stored.last_polled_at.as_deref(), Some(T0));
+        assert_eq!(stored.last_error.as_deref(), Some("registry down"));
+
+        let saved = upsert_poll_override_with(&conn, "app", "dev", 5, Some(EXP0), T1).unwrap();
+        assert_eq!(saved.last_polled_at, None);
+        assert_eq!(saved.last_error, None);
+    }
+
+    #[test]
+    fn poll_override_stores_no_expiry_as_null() {
+        let conn = poll_db();
+        let saved = upsert_poll_override_with(&conn, "app", "dev", 5, None, T0).unwrap();
+        assert_eq!(saved.expires_at, None);
+        let is_null: bool = conn
+            .query_row(
+                "SELECT expires_at IS NULL FROM poll_overrides WHERE name = 'app' AND namespace = 'dev'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(is_null);
+    }
+
+    #[test]
+    fn poll_overrides_are_listed_by_namespace_then_name() {
+        let conn = poll_db();
+        for (name, namespace) in [("b", "prod"), ("z", "dev"), ("a", "prod"), ("m", "dev")] {
+            upsert_poll_override_with(&conn, name, namespace, 5, None, T0).unwrap();
+        }
+        let keys: Vec<(String, String)> = list_poll_overrides_with(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.namespace, o.name))
+            .collect();
+        let expected = [("dev", "m"), ("dev", "z"), ("prod", "a"), ("prod", "b")]
+            .map(|(ns, n)| (ns.to_string(), n.to_string()));
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn poll_override_delete_reports_whether_it_existed() {
+        let conn = poll_db();
+        upsert_poll_override_with(&conn, "app", "dev", 5, None, T0).unwrap();
+        // Swapped name and namespace must not match.
+        assert!(!delete_poll_override_with(&conn, "dev", "app").unwrap());
+        assert!(delete_poll_override_with(&conn, "app", "dev").unwrap());
+        assert!(!delete_poll_override_with(&conn, "app", "dev").unwrap());
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_expired_keeps_an_override_saved_again() {
+        let conn = poll_db();
+        upsert_poll_override_with(&conn, "app", "dev", 5, Some(EXP0), T0).unwrap();
+        // Saved again with a new expiry after the poller read EXP0.
+        upsert_poll_override_with(&conn, "app", "dev", 5, Some(EXP1), T1).unwrap();
+        assert!(!delete_expired_poll_override_with(&conn, "app", "dev", EXP0).unwrap());
+        assert_eq!(list_poll_overrides_with(&conn).unwrap().len(), 1);
+
+        assert!(delete_expired_poll_override_with(&conn, "app", "dev", EXP1).unwrap());
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mark_polled_records_time_and_error() {
+        let conn = poll_db();
+        upsert_poll_override_with(&conn, "app", "dev", 5, None, T0).unwrap();
+        upsert_poll_override_with(&conn, "other", "dev", 5, None, T0).unwrap();
+
+        mark_poll_override_polled_with(&conn, "app", "dev", T0, Some("timeout")).unwrap();
+        let list = list_poll_overrides_with(&conn).unwrap();
+        assert_eq!(list[0].last_polled_at.as_deref(), Some(T0));
+        assert_eq!(list[0].last_error.as_deref(), Some("timeout"));
+        assert_eq!(list[1].last_polled_at, None);
+
+        mark_poll_override_polled_with(&conn, "app", "dev", T1, None).unwrap();
+        let list = list_poll_overrides_with(&conn).unwrap();
+        assert_eq!(list[0].last_polled_at.as_deref(), Some(T1));
+        assert_eq!(list[0].last_error, None);
+        assert_eq!(list[0].updated_at, T0);
+    }
+
+    #[test]
+    fn mark_polled_does_not_recreate_a_removed_override() {
+        let conn = poll_db();
+        upsert_poll_override_with(&conn, "app", "dev", 5, None, T0).unwrap();
+        delete_poll_override_with(&conn, "app", "dev").unwrap();
+        mark_poll_override_polled_with(&conn, "app", "dev", T1, Some("late")).unwrap();
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn poll_override_out_of_range_interval_is_an_error() {
+        let conn = poll_db();
+        conn.execute(
+            "INSERT INTO poll_overrides (name, namespace, interval_minutes, created_at, updated_at)
+                   VALUES ('app', 'dev', 4294967296, ?1, ?1)",
+            [T0],
+        )
+        .unwrap();
+        assert!(matches!(
+            list_poll_overrides_with(&conn),
+            Err(Error::IntegralValueOutOfRange(2, 4_294_967_296))
+        ));
+    }
 
     #[test]
     fn resolve_db_path_creates_missing_nested_dir() {
@@ -518,6 +797,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM workloads", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn poll_overrides_table_is_created_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        create_tables(&conn).unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA table_info(poll_overrides)").unwrap();
+        // (name, type, notnull, pk position)
+        let columns: Vec<(String, String, bool, i64)> = stmt
+            .query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(5)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let expected = [
+            ("name", "TEXT", true, 1),
+            ("namespace", "TEXT", true, 2),
+            ("interval_minutes", "INTEGER", true, 0),
+            ("expires_at", "TEXT", false, 0),
+            ("created_at", "TEXT", true, 0),
+            ("updated_at", "TEXT", true, 0),
+            ("last_polled_at", "TEXT", false, 0),
+            ("last_error", "TEXT", false, 0),
+        ]
+        .map(|(n, t, nn, pk)| (n.to_string(), t.to_string(), nn, pk));
+        assert_eq!(columns, expected);
     }
 
     #[test]
