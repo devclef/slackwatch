@@ -4,6 +4,7 @@
 // where frontend/vite.config.ts is not loaded.
 import '@testing-library/jest-dom/vitest';
 import React from 'react';
+import axios from 'axios';
 import { render, screen, waitFor, act, cleanup } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Home, HOME_SCAN_POLL_INTERVAL_MS } from '../components/Home';
@@ -162,16 +163,25 @@ describe('Home component', () => {
   });
 
   it('shows the error text the API sent in an {error} body', async () => {
-    // api.getAllWorkloads throws the body's message for {error: "..."} replies.
-    mockedApi.getAllWorkloads.mockRejectedValue(new Error('database is locked'));
+    // Run the real getAllWorkloads so the {error} body goes through api.ts.
+    const actual = await vi.importActual<typeof import('../api')>('../api');
+    const getSpy = vi
+      .spyOn(axios, 'get')
+      .mockResolvedValue({ data: { error: 'database is locked' } });
+    mockedApi.getAllWorkloads.mockImplementation(actual.api.getAllWorkloads);
     console.error = vi.fn();
 
-    render(<Home />);
+    try {
+      render(<Home />);
 
-    await waitFor(() => {
-      expect(screen.getByText('Error: database is locked')).toBeInTheDocument();
-    });
-    expect(screen.queryByText(/Failed to fetch workloads/)).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByText('Error: database is locked')).toBeInTheDocument();
+      });
+      expect(getSpy).toHaveBeenCalledWith('/api/workloads');
+      expect(screen.queryByText(/Failed to fetch workloads/)).not.toBeInTheDocument();
+    } finally {
+      getSpy.mockRestore();
+    }
   });
 
   it('shows no banner when no scan is running', async () => {
