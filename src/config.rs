@@ -53,7 +53,7 @@ fn default_schedule() -> String {
     "0 0 */2 * * *".to_string()
 }
 fn default_data_dir() -> String {
-    "/app/slackwatch/data".to_string()
+    "/app/data".to_string()
 }
 
 fn default_run_at_startup() -> bool {
@@ -369,5 +369,19 @@ mod tests {
         writeln!(file, "[system]\ndigest_check_enabled = false").unwrap();
         let settings = Settings::new().expect("Settings should load successfully");
         assert!(!settings.system.digest_check_enabled);
+    }
+
+    #[test]
+    fn test_data_dir_defaults_to_app_data() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        clear_env();
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut file = File::create(&config_path).unwrap();
+        writeln!(file, "[system]\nschedule = \"0 0 * * * *\"").unwrap();
+        std::env::set_var("SLACKWATCH_CONFIG", config_path.to_str().unwrap());
+        let settings = Settings::new().expect("Settings should load successfully");
+        assert_eq!(settings.system.data_dir, "/app/data");
+        assert_eq!(System::default().data_dir, "/app/data");
     }
 }
