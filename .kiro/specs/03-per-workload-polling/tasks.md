@@ -147,7 +147,7 @@
     - The fourteen tests listed for `PollOverrideControl.test.tsx`, the one for `WorkloadCard.test.tsx` and the two for `Home.test.tsx` are added.
   - _Requirements: R1.1, R2.1, R3.1, R4.2, R4.3, R9.1, R9.2, R9.3, R9.4, R9.5, R9.6_
 
-- [ ] 9. Document per-workload polling
+- [x] 9. Document per-workload polling
   - Agent: `backend-dev` · Depends on: 5, 6, 8
   - Scope: `docs/workload_polling.md` (new), `docs/SUMMARY.md`, `docs/configuration.md`, `README.md`
   - Design: "R11 Docs"; `requirements.md` "Operational notes"
