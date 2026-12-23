@@ -865,4 +865,123 @@ spec:
             assert!(content.contains("image: org/app:1.3.0\n"), "{content}");
         }
     }
+
+    /// A git repo in `dir` with `files` (path, contents) in one commit.
+    fn init_repo(dir: &Path, files: &[(&str, &str)]) -> Repository {
+        let repo = Repository::init(dir).unwrap();
+        for (path, contents) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        stage_changes(&repo).unwrap();
+        {
+            let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+            let sig = Signature::now("Test", "test@example.invalid").unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[]).unwrap();
+        }
+        repo
+    }
+
+    fn head_id(repo: &Repository) -> git2::Oid {
+        find_last_commit(repo).unwrap().id()
+    }
+
+    fn test_config() -> GitopsConfig {
+        GitopsConfig {
+            name: "test-repo".to_string(),
+            repository_url: "https://git.example.invalid/test-repo.git".to_string(),
+            branch: "main".to_string(),
+            commit_name: "Test".to_string(),
+            commit_email: "test@example.invalid".to_string(),
+            access_token_env_name: "SLACKWATCH_TEST_UNSET_TOKEN".to_string(),
+            commit_message: "upgrade".to_string(),
+        }
+    }
+
+    fn upgrade_workload(image: &str, latest_version: &str) -> Workload {
+        Workload {
+            name: "app".to_string(),
+            namespace: "default".to_string(),
+            image: image.to_string(),
+            current_version: String::new(),
+            latest_version: latest_version.to_string(),
+            exclude_pattern: None,
+            include_pattern: None,
+            git_ops_repo: Some("test-repo".to_string()),
+            git_directory: Some("apps/app".to_string()),
+            update_available: UpdateStatus::Available,
+            last_scanned: "now".to_string(),
+            scan_exhausted: "False".to_string(),
+            error: None,
+            auto_upgrade: None,
+            running_digest: None,
+            registry_digest: None,
+            digest_status: crate::models::DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
+        }
+    }
+
+    #[test]
+    fn commit_if_changed_skips_an_unchanged_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path(), &[("a.yaml", "a: 1\n")]);
+        let before = head_id(&repo);
+
+        stage_changes(&repo).unwrap();
+        let commit = commit_if_changed(&repo, "msg", "Test", "test@example.invalid").unwrap();
+
+        assert!(commit.is_none());
+        assert_eq!(head_id(&repo), before);
+    }
+
+    #[test]
+    fn commit_if_changed_commits_a_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path(), &[("a.yaml", "a: 1\n")]);
+        let before = head_id(&repo);
+
+        fs::write(temp.path().join("a.yaml"), "a: 2\n").unwrap();
+        stage_changes(&repo).unwrap();
+        let commit = commit_if_changed(&repo, "msg", "Test", "test@example.invalid")
+            .unwrap()
+            .expect("a commit");
+
+        assert_eq!(commit.parent_id(0).unwrap(), before);
+        assert_eq!(head_id(&repo), commit.id());
+        assert_eq!(commit.message().unwrap(), "msg");
+    }
+
+    #[test]
+    fn version_upgrade_fails_when_no_manifest_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = manifest("Deployment", "org/other:1.0.0");
+        let repo = init_repo(temp.path(), &[("apps/app/a.yaml", &other)]);
+        let before = head_id(&repo);
+        let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+
+        let err = push_version_upgrade("unused", temp.path(), &test_config(), &workload)
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, "no Deployment, StatefulSet or Helm values in apps/app use org/app");
+        assert_eq!(head_id(&repo), before);
+        assert_eq!(fs::read_to_string(temp.path().join("apps/app/a.yaml")).unwrap(), other);
+    }
+
+    #[test]
+    fn version_upgrade_skips_when_already_on_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = manifest("StatefulSet", "org/app:1.1.0");
+        let repo = init_repo(temp.path(), &[("apps/app/a.yaml", &current)]);
+        let before = head_id(&repo);
+        let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+
+        let pushed = push_version_upgrade("unused", temp.path(), &test_config(), &workload).unwrap();
+
+        assert!(!pushed);
+        assert_eq!(head_id(&repo), before);
+        assert_eq!(fs::read_to_string(temp.path().join("apps/app/a.yaml")).unwrap(), current);
+    }
 }
