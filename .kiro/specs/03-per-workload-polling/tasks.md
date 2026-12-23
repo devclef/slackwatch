@@ -120,7 +120,7 @@
     - The nine tests listed for `src/api.rs` are added, using namespace `ns-a`, name `app-b` and a fixed `now`.
   - _Requirements: R1.3, R2.1, R3.2, R4.1, R4.3, R4.5, R7.2, R8.1, R8.2, R8.3, R8.4, R8.5, R8.6_
 
-- [ ] 7. Add the frontend types, API calls and interval and expiry helpers
+- [x] 7. Add the frontend types, API calls and interval and expiry helpers
   - Agent: `frontend-dev` · Depends on: none
   - Scope: `frontend/src/types.ts`, `frontend/src/api.ts`, `frontend/src/pollInterval.ts` (new), `frontend/src/__tests__/api.test.ts`, `frontend/src/__tests__/pollInterval.test.ts` (new)
   - Design: "R9 Frontend" > "Types", "API client", "Helpers"; "Tests" (rows `api.test.ts` and `pollInterval.test.ts`)
