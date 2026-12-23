@@ -21,6 +21,22 @@ pub async fn update_single_workload(current_workload: Workload, max_pages: usize
     )
     .await
     .map_err(|e| e.to_string())?;
+    scan_found_workload(workload, max_pages, UpdateNotice::All).await
+}
+
+/// Scan one workload for an override poll. Only an update that is new since
+/// the last stored scan of this workload is sent as "Update Available".
+pub async fn poll_single_workload(name: &str, namespace: &str, max_pages: usize) -> Result<(), String> {
+    let previous = database::client::last_stored_workload(name, namespace)
+        .map_err(|e| format!("could not read the last scan of {namespace}/{name}: {e}"))?;
+    let workload = find_specific_workload(name, namespace)
+        .await
+        .map_err(|e| e.to_string())?;
+    scan_found_workload(workload, max_pages, UpdateNotice::NewSince(previous.map(Box::new))).await
+}
+
+/// Scan, store and finish one workload already found in the cluster.
+async fn scan_found_workload(workload: Workload, max_pages: usize, notice: UpdateNotice) -> Result<(), String> {
     log::info!("Found workload: {:?}", workload);
     let scan_id = get_latest_scan_id().unwrap_or(0) + 1;
     let enabled = digest_check_enabled();
@@ -34,7 +50,7 @@ pub async fn update_single_workload(current_workload: Workload, max_pages: usize
         digest_changes.push(change);
     }
     store_scan(&result.workload, scan_id)?;
-    finish_scan(vec![result], digest_changes).await;
+    finish_scan(vec![result], digest_changes, &notice).await;
     Ok(())
 }
 
@@ -78,7 +94,7 @@ pub async fn fetch_and_update_all_watched(
         results.push(result);
     }
 
-    finish_scan(results, digest_changes).await;
+    finish_scan(results, digest_changes, &UpdateNotice::All).await;
     Ok(())
 }
 
@@ -161,7 +177,9 @@ fn store_scan(workload: &Workload, scan_id: i32) -> Result<(), String> {
 ///
 /// A workload without a version target may instead be pinned to a rebuilt
 /// image (`slackwatch.digest: upgrade`).
-async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>) {
+///
+/// `notice` picks which "Update Available" entries are sent.
+async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>, notice: &UpdateNotice) {
     let mut updates_available: Vec<Workload> = Vec::new();
     let mut upgraded: Vec<(String, String, String)> = Vec::new();
 
@@ -185,7 +203,7 @@ async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>
                 ));
             }
         }
-        if workload.update_available == UpdateStatus::Available {
+        if workload.update_available == UpdateStatus::Available && notice.includes(&workload) {
             updates_available.push(workload);
         }
     }
