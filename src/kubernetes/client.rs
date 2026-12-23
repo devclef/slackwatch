@@ -61,6 +61,15 @@ fn running_digest_of(pod: &Pod, container: &str) -> Option<String> {
         .and_then(|status| digest_in_image_id(&status.image_id))
 }
 
+/// False for pods that have finished (`Succeeded`, `Failed`) or are being deleted.
+fn pod_is_live(pod: &Pod) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    let phase = pod.status.as_ref().and_then(|status| status.phase.as_deref());
+    !matches!(phase, Some("Succeeded") | Some("Failed"))
+}
+
 async fn create_workload_from_pod(pod: Pod) -> Option<Workload> {
     let annotations = pod.metadata.annotations.as_ref()?;
     if annotations.get("slackwatch.enable") != Some(&"true".to_string()) {
@@ -104,7 +113,7 @@ pub async fn find_specific_workload(
 ) -> Result<Workload, KubeError> {
     let client = Client::new().await?;
     let pods = client.list_pods().await?;
-    for pod in pods {
+    for pod in pods.into_iter().filter(pod_is_live) {
         if let Some(workload) = create_workload_from_pod(pod).await {
             if workload.name == request_name && workload.namespace == request_namespace {
                 return Ok(workload);
@@ -126,7 +135,8 @@ pub async fn find_enabled_workloads() -> Result<Vec<Workload>, KubeError> {
     // Map pods to a Vec of Futures
     let futures: Vec<_> = pods
         .into_iter()
-        .map(|pod| create_workload_from_pod(pod.clone()))
+        .filter(pod_is_live)
+        .map(create_workload_from_pod)
         .collect();
 
     // Await all futures and filter out None values
@@ -172,6 +182,89 @@ mod tests {
             value["status"] = json!({ "containerStatuses": statuses });
         }
         serde_json::from_value(value).expect("valid pod")
+    }
+
+    /// Returns `p` with `value` set at the JSON `path` (for example `["status", "phase"]`).
+    fn with_field(p: Pod, path: &[&str], value: serde_json::Value) -> Pod {
+        let mut json = serde_json::to_value(p).expect("pod to json");
+        let mut node = &mut json;
+        for key in path {
+            node = &mut node[*key];
+        }
+        *node = value;
+        serde_json::from_value(json).expect("valid pod")
+    }
+
+    fn with_phase(p: Pod, phase: &str) -> Pod {
+        with_field(p, &["status", "phase"], json!(phase))
+    }
+
+    fn with_deletion_timestamp(p: Pod, at: &str) -> Pod {
+        with_field(p, &["metadata", "deletionTimestamp"], json!(at))
+    }
+
+    fn with_namespace(p: Pod, namespace: &str) -> Pod {
+        with_field(p, &["metadata", "namespace"], json!(namespace))
+    }
+
+    fn with_pod_name(p: Pod, name: &str) -> Pod {
+        with_field(p, &["metadata", "name"], json!(name))
+    }
+
+    fn with_creation_timestamp(p: Pod, at: &str) -> Pod {
+        with_field(p, &["metadata", "creationTimestamp"], json!(at))
+    }
+
+    fn enabled_pod() -> Pod {
+        pod(
+            json!({ "slackwatch.enable": "true" }),
+            &[("app", "reg/app:1.0.0", "")],
+            true,
+        )
+    }
+
+    #[test]
+    fn pod_is_live_drops_finished_pods() {
+        assert!(!pod_is_live(&with_phase(enabled_pod(), "Succeeded")));
+        assert!(!pod_is_live(&with_phase(enabled_pod(), "Failed")));
+    }
+
+    #[test]
+    fn pod_is_live_drops_terminating_pods() {
+        let p = with_deletion_timestamp(enabled_pod(), "2026-01-02T03:04:05Z");
+        assert!(!pod_is_live(&p));
+        let p = with_phase(p, "Running");
+        assert!(!pod_is_live(&p));
+    }
+
+    #[test]
+    fn pod_is_live_keeps_running_pending_unknown_and_statusless_pods() {
+        assert!(pod_is_live(&with_phase(enabled_pod(), "Running")));
+        assert!(pod_is_live(&with_phase(enabled_pod(), "Pending")));
+        assert!(pod_is_live(&with_phase(enabled_pod(), "Unknown")));
+        assert!(pod_is_live(&enabled_pod()));
+        let statusless = pod(json!({}), &[("app", "reg/app:1", "")], false);
+        assert!(pod_is_live(&statusless));
+    }
+
+    #[test]
+    fn pod_setters_change_only_their_field() {
+        let p = with_creation_timestamp(
+            with_pod_name(with_namespace(enabled_pod(), "other"), "app-7f9c"),
+            "2026-01-02T03:04:05Z",
+        );
+        assert_eq!(p.metadata.namespace.as_deref(), Some("other"));
+        assert_eq!(p.metadata.name.as_deref(), Some("app-7f9c"));
+        assert!(p.metadata.creation_timestamp.is_some());
+        assert!(p.metadata.deletion_timestamp.is_none());
+        assert_eq!(
+            p.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("slackwatch.enable"))
+                .map(String::as_str),
+            Some("true")
+        );
     }
 
     #[test]
