@@ -2,6 +2,15 @@ apiVersion: v1
 entries:
   slackwatch-helm:
   - apiVersion: v2
+    created: "2026-12-23T14:55:39.039606065Z"
+    description: A Helm chart for Kubernetes to deploy Slackwatch
+    digest: daa48925ac152e878824feaabbc1d386c1aaa198ddf2040c32ef46bd83243d86
+    name: slackwatch-helm
+    type: application
+    urls:
+    - https://github.com/devclef/slackwatch/releases/download/slackwatch-helm-0.2.0/slackwatch-helm-0.2.0.tgz
+    version: 0.2.0
+  - apiVersion: v2
     created: "2026-12-23T11:57:39.257528095Z"
     description: A Helm chart for Kubernetes to deploy Slackwatch
     digest: aebfea8d62415ea1b890baf7941426f6e792dd8e9e89a8fc7641e4be2a966089
@@ -47,4 +56,4 @@ entries:
     urls:
     - https://github.com/slackspace-io/slackwatch/releases/download/slackwatch-helm-0.1.0/slackwatch-helm-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-23T11:57:39.257547802Z"
+generated: "2026-12-23T14:55:39.039619615Z"
