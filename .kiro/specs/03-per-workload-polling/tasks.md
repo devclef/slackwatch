@@ -62,7 +62,7 @@
     - The five tests listed for task 2 are added, and the existing tests in the file pass unchanged.
   - _Requirements: R10.1, R10.2, R6.1, R1.3_
 
-- [ ] 3. Add the switch, the limits, validation, expiry and the due-poll logic
+- [x] 3. Add the switch, the limits, validation, expiry and the due-poll logic
   - Agent: `backend-dev` · Depends on: 1
   - Scope: `src/config.rs`, `src/services/poll_override.rs` (new), `src/services/mod.rs`
   - Design: "R7 The switch"; "R4–R5 Polling logic" > "Limits", "Validation", "Expiry", "Global switch, read with a fallback", "Which overrides are due", "Running the due polls"; "Tests" (rows `src/config.rs` and `src/services/poll_override.rs`)
