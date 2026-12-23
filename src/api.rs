@@ -11,7 +11,7 @@ use crate::services::workloads::{start_full_refresh, update_single_workload};
 use crate::gitops::run_git_operations;
 use crate::services::scheduler::next_schedule_time;
 use crate::database::client::{return_all_workloads, return_workload};
-use crate::notifications::ntfy::{notify_commit, schedule_rescan};
+use crate::notifications::ntfy::schedule_rescan;
 
 pub async fn start_api_server() {
     // CORS configuration
@@ -290,7 +290,6 @@ async fn handle_ntfy_callback(
                     let wl = workload.clone();
                     let result = run_detached(async move {
                         run_git_operations(wl.clone()).await.map_err(|e| e.to_string())?;
-                        let _ = notify_commit(&wl).await;
 
                         if let Ok(settings) = Settings::new() {
                             if let Some(ref notifications) = settings.notifications {
