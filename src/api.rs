@@ -4,8 +4,18 @@ use warp::http::Method;
 use serde_json::json;
 use std::collections::HashMap;
 use std::future::Future;
-use crate::models::Workload;
+use chrono::{DateTime, Utc};
+use rusqlite::Connection;
+use crate::models::{PollOverride, Workload};
 use crate::config::{Settings, DEFAULT_REGISTRY_MAX_PAGES};
+use crate::database::client::{
+    delete_poll_override_with, last_stored_workload_with, list_poll_overrides_with,
+    upsert_poll_override_with,
+};
+use crate::services::poll_override::{
+    expires_at_for, is_expired, parse_override_request, valid_k8s_name, DEFAULT_EXPIRY_HOURS,
+    MAX_EXPIRY_HOURS, MAX_INTERVAL_MINUTES, MIN_EXPIRY_HOURS, MIN_INTERVAL_MINUTES,
+};
 use crate::services::refresh::{RefreshState, RefreshStatus};
 use crate::services::workloads::{start_full_refresh, update_single_workload};
 use crate::gitops::run_git_operations;
@@ -336,9 +346,354 @@ async fn handle_ntfy_callback(
     }
 }
 
+/// A status and an optional JSON body; `None` means an empty body.
+type ApiReply = (warp::http::StatusCode, Option<serde_json::Value>);
+
+fn error_reply(status: warp::http::StatusCode, text: impl Into<String>) -> ApiReply {
+    (status, Some(json!({ "error": text.into() })))
+}
+
+fn invalid_name_reply() -> ApiReply {
+    error_reply(
+        warp::http::StatusCode::BAD_REQUEST,
+        "invalid namespace or workload name",
+    )
+}
+
+/// GET /api/poll-overrides: the switch, the limits and the unexpired overrides.
+fn list_poll_overrides_reply(conn: &Connection, enabled: bool, now: DateTime<Utc>) -> ApiReply {
+    match list_poll_overrides_with(conn) {
+        Ok(overrides) => {
+            let overrides: Vec<PollOverride> =
+                overrides.into_iter().filter(|o| !is_expired(o, now)).collect();
+            (
+                warp::http::StatusCode::OK,
+                Some(json!({
+                    "enabled": enabled,
+                    "min_minutes": MIN_INTERVAL_MINUTES,
+                    "max_minutes": MAX_INTERVAL_MINUTES,
+                    "default_expiry_hours": DEFAULT_EXPIRY_HOURS,
+                    "min_expiry_hours": MIN_EXPIRY_HOURS,
+                    "max_expiry_hours": MAX_EXPIRY_HOURS,
+                    "overrides": overrides,
+                })),
+            )
+        }
+        Err(e) => error_reply(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to list polling overrides: {}", e),
+        ),
+    }
+}
+
+/// PUT /api/poll-overrides/{namespace}/{name}: create or change an override.
+fn put_poll_override_reply(
+    conn: &Connection,
+    enabled: bool,
+    namespace: &str,
+    name: &str,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> ApiReply {
+    if !valid_k8s_name(namespace) || !valid_k8s_name(name) {
+        return invalid_name_reply();
+    }
+    if !enabled {
+        return error_reply(
+            warp::http::StatusCode::CONFLICT,
+            "per-workload polling is disabled (system.poll_overrides_enabled = false)",
+        );
+    }
+    let request = match parse_override_request(body) {
+        Ok(request) => request,
+        Err(e) => return error_reply(warp::http::StatusCode::BAD_REQUEST, e),
+    };
+    let save_failed = |e: rusqlite::Error| {
+        error_reply(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to save the polling override: {}", e),
+        )
+    };
+    match last_stored_workload_with(conn, name, namespace) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_reply(
+                warp::http::StatusCode::NOT_FOUND,
+                format!("no scanned workload {}/{}", namespace, name),
+            )
+        }
+        Err(e) => return save_failed(e),
+    }
+    let expires_at = expires_at_for(now, request.expires_in_hours);
+    match upsert_poll_override_with(
+        conn,
+        name,
+        namespace,
+        request.interval_minutes,
+        expires_at.as_deref(),
+        &now.to_rfc3339(),
+    ) {
+        Ok(saved) => (warp::http::StatusCode::OK, Some(json!(saved))),
+        Err(e) => save_failed(e),
+    }
+}
+
+/// DELETE /api/poll-overrides/{namespace}/{name}: 204 whether or not it existed.
+/// The switch does not apply.
+fn delete_poll_override_reply(conn: &Connection, namespace: &str, name: &str) -> ApiReply {
+    if !valid_k8s_name(namespace) || !valid_k8s_name(name) {
+        return invalid_name_reply();
+    }
+    match delete_poll_override_with(conn, name, namespace) {
+        Ok(_) => (warp::http::StatusCode::NO_CONTENT, None),
+        Err(e) => error_reply(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to remove the polling override: {}", e),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::client::{create_tables, insert_workload_with};
+    use crate::models::{DigestStatus, UpdateStatus};
+    use warp::http::StatusCode;
+
+    const NS: &str = "ns-a";
+    const NAME: &str = "app-b";
+
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-02T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn empty_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        conn
+    }
+
+    /// A database with one scan of `ns-a/app-b`.
+    fn scanned_db() -> Connection {
+        let conn = empty_db();
+        let workload = Workload {
+            name: NAME.to_string(),
+            exclude_pattern: None,
+            git_ops_repo: None,
+            include_pattern: None,
+            update_available: UpdateStatus::NotAvailable,
+            git_directory: None,
+            image: "example/app-b:1.0.0".to_string(),
+            last_scanned: "2026-11-02T09:00:00Z".to_string(),
+            namespace: NS.to_string(),
+            current_version: "1.0.0".to_string(),
+            latest_version: "1.0.0".to_string(),
+            scan_exhausted: "False".to_string(),
+            error: None,
+            auto_upgrade: None,
+            running_digest: None,
+            registry_digest: None,
+            digest_status: DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
+        };
+        insert_workload_with(&conn, &workload, 1).unwrap();
+        conn
+    }
+
+    fn put(conn: &Connection, enabled: bool, body: &str) -> ApiReply {
+        put_poll_override_reply(conn, enabled, NS, NAME, body.as_bytes(), fixed_now())
+    }
+
+    fn error_of(reply: &ApiReply) -> String {
+        reply.1.as_ref().unwrap()["error"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn list_poll_overrides_reply_has_switch_limits_and_rows() {
+        let conn = scanned_db();
+        upsert_poll_override_with(&conn, NAME, NS, 5, None, "2026-11-02T09:00:00+00:00").unwrap();
+        let (status, body) = list_poll_overrides_reply(&conn, false, fixed_now());
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["min_minutes"], 1);
+        assert_eq!(body["max_minutes"], 1440);
+        assert_eq!(body["default_expiry_hours"], 12);
+        assert_eq!(body["min_expiry_hours"], 1);
+        assert_eq!(body["max_expiry_hours"], 720);
+        let rows = body["overrides"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], NAME);
+        assert_eq!(rows[0]["namespace"], NS);
+        assert_eq!(rows[0]["interval_minutes"], 5);
+        assert_eq!(rows[0]["expires_at"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn list_poll_overrides_reply_hides_expired_rows() {
+        let conn = empty_db();
+        let saved = "2026-11-01T00:00:00+00:00";
+        upsert_poll_override_with(&conn, "gone", NS, 5, Some("2026-11-02T09:59:59+00:00"), saved).unwrap();
+        upsert_poll_override_with(&conn, "edge", NS, 5, Some("2026-11-02T10:00:00+00:00"), saved).unwrap();
+        upsert_poll_override_with(&conn, "kept", NS, 5, Some("2026-11-02T10:00:01+00:00"), saved).unwrap();
+        let (status, body) = list_poll_overrides_reply(&conn, true, fixed_now());
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["enabled"], true);
+        let names: Vec<&str> = body["overrides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["kept"]);
+    }
+
+    #[test]
+    fn put_poll_override_creates_then_changes() {
+        let conn = scanned_db();
+        let (status, body) = put(&conn, true, r#"{"interval_minutes": 5}"#);
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["name"], NAME);
+        assert_eq!(body["namespace"], NS);
+        assert_eq!(body["interval_minutes"], 5);
+        assert_eq!(body["created_at"], fixed_now().to_rfc3339());
+
+        let later = fixed_now() + chrono::Duration::minutes(3);
+        let (status, body) = put_poll_override_reply(
+            &conn,
+            true,
+            NS,
+            NAME,
+            br#"{"interval_minutes": 30, "expires_in_hours": 2}"#,
+            later,
+        );
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["interval_minutes"], 30);
+        assert_eq!(body["created_at"], fixed_now().to_rfc3339());
+        assert_eq!(body["updated_at"], later.to_rfc3339());
+        assert_eq!(
+            body["expires_at"],
+            (later + chrono::Duration::hours(2)).to_rfc3339()
+        );
+        let stored = list_poll_overrides_with(&conn).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].interval_minutes, 30);
+    }
+
+    #[test]
+    fn put_poll_override_sets_default_requested_or_no_expiry() {
+        let now = fixed_now();
+        let cases = [
+            (r#"{"interval_minutes": 5}"#, Some((now + chrono::Duration::hours(12)).to_rfc3339())),
+            (
+                r#"{"interval_minutes": 5, "expires_in_hours": 48}"#,
+                Some((now + chrono::Duration::hours(48)).to_rfc3339()),
+            ),
+            (r#"{"interval_minutes": 5, "expires_in_hours": null}"#, None),
+        ];
+        for (body, expected) in cases {
+            let conn = scanned_db();
+            let (status, reply) = put(&conn, true, body);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(reply.unwrap()["expires_at"], json!(expected), "{body}");
+            let stored = list_poll_overrides_with(&conn).unwrap();
+            assert_eq!(stored[0].expires_at, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn put_poll_override_rejects_bad_names_and_bodies() {
+        let conn = scanned_db();
+        let good = br#"{"interval_minutes": 5}"#;
+        for (namespace, name) in [("NS-A", NAME), (NS, "app_b"), ("", NAME), (NS, "-app")] {
+            let reply = put_poll_override_reply(&conn, true, namespace, name, good, fixed_now());
+            assert_eq!(reply.0, StatusCode::BAD_REQUEST, "{namespace}/{name}");
+            assert_eq!(error_of(&reply), "invalid namespace or workload name");
+        }
+        // A bad name wins over the switch.
+        let reply = put_poll_override_reply(&conn, false, "Bad", NAME, good, fixed_now());
+        assert_eq!(reply.0, StatusCode::BAD_REQUEST);
+
+        let bodies: [&[u8]; 5] = [
+            b"\xff\xfe not json",
+            b"{",
+            br#"{"interval_minutes": 0}"#,
+            br#"{"interval_minutes": 1441}"#,
+            br#"{"interval_minutes": 5, "expires_in_hours": 721}"#,
+        ];
+        for body in bodies {
+            let reply = put_poll_override_reply(&conn, true, NS, NAME, body, fixed_now());
+            assert_eq!(reply.0, StatusCode::BAD_REQUEST);
+            assert_eq!(error_of(&reply), parse_override_request(body).unwrap_err());
+        }
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn put_poll_override_needs_a_scanned_workload() {
+        let conn = scanned_db();
+        let reply = put_poll_override_reply(
+            &conn,
+            true,
+            NS,
+            "other-app",
+            br#"{"interval_minutes": 5}"#,
+            fixed_now(),
+        );
+        assert_eq!(reply.0, StatusCode::NOT_FOUND);
+        assert_eq!(error_of(&reply), "no scanned workload ns-a/other-app");
+        // Name and namespace swapped is a different workload.
+        let reply = put_poll_override_reply(
+            &conn,
+            true,
+            NAME,
+            NS,
+            br#"{"interval_minutes": 5}"#,
+            fixed_now(),
+        );
+        assert_eq!(reply.0, StatusCode::NOT_FOUND);
+        assert_eq!(error_of(&reply), "no scanned workload app-b/ns-a");
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn put_poll_override_is_refused_when_disabled() {
+        let conn = scanned_db();
+        let reply = put(&conn, false, r#"{"interval_minutes": 5}"#);
+        assert_eq!(reply.0, StatusCode::CONFLICT);
+        assert_eq!(
+            error_of(&reply),
+            "per-workload polling is disabled (system.poll_overrides_enabled = false)"
+        );
+        // The switch is checked before the body.
+        let reply = put(&conn, false, "not json");
+        assert_eq!(reply.0, StatusCode::CONFLICT);
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_poll_override_is_idempotent_and_ignores_the_switch() {
+        let conn = scanned_db();
+        assert_eq!(put(&conn, true, r#"{"interval_minutes": 5}"#).0, StatusCode::OK);
+        assert_eq!(
+            delete_poll_override_reply(&conn, NS, NAME),
+            (StatusCode::NO_CONTENT, None)
+        );
+        assert!(list_poll_overrides_with(&conn).unwrap().is_empty());
+        assert_eq!(
+            delete_poll_override_reply(&conn, NS, NAME),
+            (StatusCode::NO_CONTENT, None)
+        );
+        let reply = delete_poll_override_reply(&conn, "Bad", NAME);
+        assert_eq!(reply.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error_of(&reply), "invalid namespace or workload name");
+    }
 
     fn list_route() -> impl Filter<Extract = (&'static str,), Error = Rejection> + Clone {
         workloads_list_path().map(|| "list")
