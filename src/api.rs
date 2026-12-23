@@ -89,11 +89,7 @@ pub async fn start_api_server() {
         .and_then(handle_list_poll_overrides);
 
     // PUT /api/poll-overrides/{namespace}/{name} - Set a polling override
-    let set_poll_override = poll_override_item_path()
-        .and(warp::put())
-        .and(warp::body::content_length_limit(1024))
-        .and(warp::body::bytes())
-        .and_then(handle_put_poll_override);
+    let set_poll_override = put_poll_override_request().and_then(handle_put_poll_override);
 
     // DELETE /api/poll-overrides/{namespace}/{name} - Remove a polling override
     let remove_poll_override = poll_override_item_path()
@@ -103,9 +99,8 @@ pub async fn start_api_server() {
     // Serve static files from the frontend/dist directory
     let static_files = warp::fs::dir("frontend/dist");
 
-    // Fallback route for SPA - serve index.html for any other route
-    let spa_fallback = warp::any()
-        .and(warp::fs::file("frontend/dist/index.html"));
+    // Fallback route for SPA - serve index.html for any other GET or HEAD
+    let spa_fallback = spa_fallback_route("frontend/dist/index.html");
 
     // Combine all routes
     let routes = get_workloads
@@ -161,6 +156,26 @@ fn poll_override_item_path(
         .and(warp::path::param::<String>())
         .and(warp::path::param::<String>())
         .and(warp::path::end())
+}
+
+/// PUT /api/poll-overrides/{namespace}/{name} with a body of at most 1024 bytes.
+fn put_poll_override_request(
+) -> impl Filter<Extract = (String, String, impl AsRef<[u8]> + Send), Error = Rejection> + Clone {
+    poll_override_item_path()
+        .and(warp::put())
+        .and(warp::body::content_length_limit(1024))
+        .and(warp::body::bytes())
+}
+
+/// Serves `index` for GET and HEAD only, so other methods keep their rejection
+/// (for example 411 or 413 from a PUT body limit) instead of getting a page.
+fn spa_fallback_route(
+    index: &'static str,
+) -> impl Filter<Extract = (warp::fs::File,), Error = Rejection> + Clone {
+    warp::get()
+        .or(warp::head())
+        .unify()
+        .and(warp::fs::file(index))
 }
 
 fn with_refresh_state(
@@ -859,6 +874,112 @@ mod tests {
         }
         for path in ["/api/poll-overrides/ns-a", "/api/poll-overrides/ns-a/app-b/extra"] {
             assert!(!warp::test::request().method("PUT").path(path).matches(&set).await);
+        }
+    }
+
+    type SharedDb = std::sync::Arc<std::sync::Mutex<Connection>>;
+
+    /// The real PUT filter chain, answered from `db` at `fixed_now()`, with the
+    /// SPA fallback behind it as in `start_api_server`. `Cargo.toml` stands in
+    /// for index.html.
+    fn put_chain(
+        db: &SharedDb,
+    ) -> impl Filter<Extract = (warp::reply::Response,), Error = Rejection> + Clone {
+        let db = db.clone();
+        let set = put_poll_override_request().map(move |ns: String, name: String, body| {
+            let conn = db.lock().unwrap();
+            into_response(put_poll_override_reply(
+                &conn,
+                true,
+                &ns,
+                &name,
+                AsRef::<[u8]>::as_ref(&body),
+                fixed_now(),
+            ))
+        });
+        set.or(spa_fallback_route("Cargo.toml").map(Reply::into_response))
+            .unify()
+    }
+
+    fn stored_count(db: &SharedDb) -> usize {
+        list_poll_overrides_with(&db.lock().unwrap()).unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn put_chain_answers_invalid_json_with_400_error() {
+        let db: SharedDb = std::sync::Arc::new(std::sync::Mutex::new(scanned_db()));
+        let reply = warp::test::request()
+            .method("PUT")
+            .path("/api/poll-overrides/ns-a/app-b")
+            .body("{not json")
+            .reply(&put_chain(&db))
+            .await;
+        assert_eq!(reply.status(), 400);
+        let body: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "error": parse_override_request(b"{not json").unwrap_err() })
+        );
+        assert_eq!(stored_count(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn put_chain_stores_a_valid_body() {
+        let db: SharedDb = std::sync::Arc::new(std::sync::Mutex::new(scanned_db()));
+        let reply = warp::test::request()
+            .method("PUT")
+            .path("/api/poll-overrides/ns-a/app-b")
+            .body(r#"{"interval_minutes": 5}"#)
+            .reply(&put_chain(&db))
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(stored_count(&db), 1);
+    }
+
+    #[tokio::test]
+    async fn put_chain_refuses_a_body_over_1024_bytes() {
+        let db: SharedDb = std::sync::Arc::new(std::sync::Mutex::new(scanned_db()));
+        let body = format!(r#"{{"interval_minutes": 5, "pad": "{}"}}"#, "x".repeat(1024));
+        let reply = warp::test::request()
+            .method("PUT")
+            .path("/api/poll-overrides/ns-a/app-b")
+            .body(body)
+            .reply(&put_chain(&db))
+            .await;
+        assert_eq!(reply.status(), 413);
+        assert_eq!(stored_count(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn put_chain_refuses_a_body_without_content_length() {
+        let db: SharedDb = std::sync::Arc::new(std::sync::Mutex::new(scanned_db()));
+        let reply = warp::test::request()
+            .method("PUT")
+            .path("/api/poll-overrides/ns-a/app-b")
+            .reply(&put_chain(&db))
+            .await;
+        assert_eq!(reply.status(), 411);
+        assert_eq!(stored_count(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn spa_fallback_serves_get_and_head_only() {
+        let fallback = spa_fallback_route("Cargo.toml");
+        for method in ["GET", "HEAD"] {
+            let reply = warp::test::request()
+                .method(method)
+                .path("/some/spa/page")
+                .reply(&fallback)
+                .await;
+            assert_eq!(reply.status(), 200, "{method}");
+        }
+        for method in ["PUT", "POST", "DELETE", "PATCH"] {
+            let reply = warp::test::request()
+                .method(method)
+                .path("/some/spa/page")
+                .reply(&fallback)
+                .await;
+            assert_ne!(reply.status(), 200, "{method} got the SPA page");
         }
     }
 
