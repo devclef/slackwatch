@@ -13,7 +13,8 @@ use crate::database::client::{
     upsert_poll_override_with,
 };
 use crate::services::poll_override::{
-    expires_at_for, is_expired, parse_override_request, valid_k8s_name, DEFAULT_EXPIRY_HOURS,
+    expires_at_for, is_expired, parse_override_request, poll_overrides_enabled, valid_k8s_name,
+    DEFAULT_EXPIRY_HOURS,
     MAX_EXPIRY_HOURS, MAX_INTERVAL_MINUTES, MIN_EXPIRY_HOURS, MIN_INTERVAL_MINUTES,
 };
 use crate::services::refresh::{RefreshState, RefreshStatus};
@@ -82,6 +83,23 @@ pub async fn start_api_server() {
         .and(warp::query::<HashMap<String, String>>())
         .and_then(handle_ntfy_callback);
 
+    // GET /api/poll-overrides - Polling overrides, switch and limits
+    let list_poll_overrides = poll_overrides_list_path()
+        .and(warp::get())
+        .and_then(handle_list_poll_overrides);
+
+    // PUT /api/poll-overrides/{namespace}/{name} - Set a polling override
+    let set_poll_override = poll_override_item_path()
+        .and(warp::put())
+        .and(warp::body::content_length_limit(1024))
+        .and(warp::body::bytes())
+        .and_then(handle_put_poll_override);
+
+    // DELETE /api/poll-overrides/{namespace}/{name} - Remove a polling override
+    let remove_poll_override = poll_override_item_path()
+        .and(warp::delete())
+        .and_then(handle_delete_poll_override);
+
     // Serve static files from the frontend/dist directory
     let static_files = warp::fs::dir("frontend/dist");
 
@@ -98,6 +116,9 @@ pub async fn start_api_server() {
         .or(get_settings)
         .or(get_next_schedule)
         .or(ntfy_callback)
+        .or(list_poll_overrides)
+        .or(set_poll_override)
+        .or(remove_poll_override)
         .or(static_files)
         .or(spa_fallback)
         .with(cors);
@@ -122,6 +143,23 @@ fn refresh_all_path() -> impl Filter<Extract = (), Error = Rejection> + Clone {
     warp::path("api")
         .and(warp::path("workloads"))
         .and(warp::path("refresh-all"))
+        .and(warp::path::end())
+}
+
+/// /api/poll-overrides, any method, and nothing below it.
+fn poll_overrides_list_path() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("poll-overrides"))
+        .and(warp::path::end())
+}
+
+/// /api/poll-overrides/{namespace}/{name}, any method.
+fn poll_override_item_path(
+) -> impl Filter<Extract = (String, String), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("poll-overrides"))
+        .and(warp::path::param::<String>())
+        .and(warp::path::param::<String>())
         .and(warp::path::end())
 }
 
@@ -453,6 +491,63 @@ fn delete_poll_override_reply(conn: &Connection, namespace: &str, name: &str) ->
     }
 }
 
+/// Turns an `ApiReply` into a response: JSON body, or empty when `None`.
+fn into_response(reply: ApiReply) -> warp::reply::Response {
+    let (status, body) = reply;
+    match body {
+        Some(body) => warp::reply::with_status(warp::reply::json(&body), status).into_response(),
+        None => warp::reply::with_status(warp::reply(), status).into_response(),
+    }
+}
+
+/// Opens the app database, or a 500 reply saying why it could not.
+fn open_database() -> Result<Connection, ApiReply> {
+    Connection::open("data.db").map_err(|e| {
+        error_reply(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to open the database: {}", e),
+        )
+    })
+}
+
+async fn handle_list_poll_overrides() -> Result<warp::reply::Response, Rejection> {
+    let reply = match open_database() {
+        Ok(conn) => list_poll_overrides_reply(&conn, poll_overrides_enabled(), Utc::now()),
+        Err(reply) => reply,
+    };
+    Ok(into_response(reply))
+}
+
+async fn handle_put_poll_override<B: AsRef<[u8]>>(
+    namespace: String,
+    name: String,
+    body: B,
+) -> Result<warp::reply::Response, Rejection> {
+    let reply = match open_database() {
+        Ok(conn) => put_poll_override_reply(
+            &conn,
+            poll_overrides_enabled(),
+            &namespace,
+            &name,
+            body.as_ref(),
+            Utc::now(),
+        ),
+        Err(reply) => reply,
+    };
+    Ok(into_response(reply))
+}
+
+async fn handle_delete_poll_override(
+    namespace: String,
+    name: String,
+) -> Result<warp::reply::Response, Rejection> {
+    let reply = match open_database() {
+        Ok(conn) => delete_poll_override_reply(&conn, &namespace, &name),
+        Err(reply) => reply,
+    };
+    Ok(into_response(reply))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +792,74 @@ mod tests {
 
     fn list_route() -> impl Filter<Extract = (&'static str,), Error = Rejection> + Clone {
         workloads_list_path().map(|| "list")
+    }
+
+    #[tokio::test]
+    async fn poll_override_routes_match_paths_and_methods() {
+        let list = poll_overrides_list_path().and(warp::get()).map(|| "list".to_string());
+        let set = poll_override_item_path()
+            .and(warp::put())
+            .map(|ns: String, name: String| format!("put {ns} {name}"));
+        let remove = poll_override_item_path()
+            .and(warp::delete())
+            .map(|ns: String, name: String| format!("delete {ns} {name}"));
+
+        let reply = warp::test::request()
+            .method("GET")
+            .path("/api/poll-overrides")
+            .reply(&list)
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body(), "list");
+        for path in ["/api/poll-overrides/ns-a", "/api/poll-overrides/ns-a/app-b"] {
+            assert!(!warp::test::request().method("GET").path(path).matches(&list).await);
+        }
+        assert!(
+            !warp::test::request()
+                .method("POST")
+                .path("/api/poll-overrides")
+                .matches(&list)
+                .await
+        );
+
+        let reply = warp::test::request()
+            .method("PUT")
+            .path("/api/poll-overrides/ns-a/app-b")
+            .reply(&set)
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body(), "put ns-a app-b");
+        let reply = warp::test::request()
+            .method("DELETE")
+            .path("/api/poll-overrides/ns-a/app-b")
+            .reply(&remove)
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body(), "delete ns-a app-b");
+
+        for method in ["GET", "POST", "DELETE"] {
+            assert!(
+                !warp::test::request()
+                    .method(method)
+                    .path("/api/poll-overrides/ns-a/app-b")
+                    .matches(&set)
+                    .await,
+                "{method} matched the PUT route"
+            );
+        }
+        for method in ["GET", "POST", "PUT"] {
+            assert!(
+                !warp::test::request()
+                    .method(method)
+                    .path("/api/poll-overrides/ns-a/app-b")
+                    .matches(&remove)
+                    .await,
+                "{method} matched the DELETE route"
+            );
+        }
+        for path in ["/api/poll-overrides/ns-a", "/api/poll-overrides/ns-a/app-b/extra"] {
+            assert!(!warp::test::request().method("PUT").path(path).matches(&set).await);
+        }
     }
 
     #[tokio::test]
