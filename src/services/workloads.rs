@@ -205,6 +205,40 @@ async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>
     }
 }
 
+/// Which "Update Available" entries a scan sends.
+pub(crate) enum UpdateNotice {
+    /// Every workload with an update: full scans, Refresh, ntfy re-scans.
+    All,
+    /// Only an update that is new since this stored scan of the same workload.
+    /// Used for the one-workload override poll.
+    /// The stored workload is boxed to keep the enum small.
+    NewSince(Option<Box<Workload>>),
+}
+
+impl UpdateNotice {
+    fn includes(&self, workload: &Workload) -> bool {
+        match self {
+            UpdateNotice::All => true,
+            UpdateNotice::NewSince(previous) => is_new_update(workload, previous.as_deref()),
+        }
+    }
+}
+
+/// Whether `current` has an update the user was not told about by the scan
+/// stored before it (R6.1).
+pub(crate) fn is_new_update(current: &Workload, previous: Option<&Workload>) -> bool {
+    if current.update_available != UpdateStatus::Available {
+        return false;
+    }
+    match previous {
+        None => true,
+        Some(previous) => {
+            previous.update_available != UpdateStatus::Available
+                || previous.latest_version != current.latest_version
+        }
+    }
+}
+
 /// The changes not covered by a commit made in this scan. `upgraded` holds the
 /// name, namespace and image of each workload that was committed.
 fn without_upgraded(
@@ -503,6 +537,78 @@ mod tests {
         )];
 
         assert_eq!(without_upgraded(changes, &upgraded), kept);
+    }
+
+    fn scanned(update_available: UpdateStatus, latest_version: &str) -> Workload {
+        Workload {
+            name: "web".to_string(),
+            exclude_pattern: None,
+            git_ops_repo: None,
+            include_pattern: None,
+            update_available,
+            git_directory: None,
+            image: "example.test/web:1.0.0".to_string(),
+            last_scanned: "2026-01-01T00:00:00+00:00".to_string(),
+            namespace: "shop".to_string(),
+            current_version: "1.0.0".to_string(),
+            latest_version: latest_version.to_string(),
+            scan_exhausted: "False".to_string(),
+            error: None,
+            auto_upgrade: None,
+            running_digest: None,
+            registry_digest: None,
+            digest_status: Default::default(),
+            digest_changed_at: None,
+            digest_policy: None,
+        }
+    }
+
+    #[test]
+    fn new_update_when_nothing_was_stored() {
+        let current = scanned(UpdateStatus::Available, "1.1.0");
+        assert!(is_new_update(&current, None));
+        assert!(UpdateNotice::NewSince(None).includes(&current));
+    }
+
+    #[test]
+    fn new_update_when_previously_not_available() {
+        let current = scanned(UpdateStatus::Available, "1.1.0");
+        let previous = scanned(UpdateStatus::NotAvailable, "");
+        assert!(is_new_update(&current, Some(&previous)));
+        assert!(UpdateNotice::NewSince(Some(Box::new(previous))).includes(&current));
+    }
+
+    #[test]
+    fn new_update_when_latest_version_changed() {
+        let current = scanned(UpdateStatus::Available, "1.2.0");
+        let previous = scanned(UpdateStatus::Available, "1.1.0");
+        assert!(is_new_update(&current, Some(&previous)));
+        assert!(UpdateNotice::NewSince(Some(Box::new(previous))).includes(&current));
+    }
+
+    #[test]
+    fn no_new_update_for_same_latest_version() {
+        let current = scanned(UpdateStatus::Available, "1.1.0");
+        let previous = scanned(UpdateStatus::Available, "1.1.0");
+        assert!(!is_new_update(&current, Some(&previous)));
+        assert!(!UpdateNotice::NewSince(Some(Box::new(previous))).includes(&current));
+    }
+
+    #[test]
+    fn no_new_update_when_none_available() {
+        let current = scanned(UpdateStatus::NotAvailable, "");
+        let previous = scanned(UpdateStatus::NotAvailable, "");
+        assert!(!is_new_update(&current, None));
+        assert!(!is_new_update(&current, Some(&previous)));
+        assert!(!UpdateNotice::NewSince(None).includes(&current));
+    }
+
+    #[test]
+    fn notice_all_includes_every_update() {
+        let current = scanned(UpdateStatus::Available, "1.1.0");
+        assert!(UpdateNotice::All.includes(&current));
+        let same = scanned(UpdateStatus::Available, "1.1.0");
+        assert!(UpdateNotice::All.includes(&same));
     }
 
     fn parse(tag: &str) -> Option<Version> {
