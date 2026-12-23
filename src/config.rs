@@ -90,19 +90,39 @@ pub struct Notifications {
     pub ntfy: Option<Ntfy>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+/// The tokens are secrets: they are left out of serialized output (the
+/// settings API) and masked in `Debug` output (logs).
+#[derive(Deserialize, Serialize, Clone)]
 #[allow(unused)]
 pub struct Ntfy {
     pub url: String,
     pub topic: String,
     pub reminder: String,
+    #[serde(skip_serializing)]
     pub token: String,
     #[serde(default)]
     pub callback_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub callback_token: Option<String>,
     #[serde(default = "default_auto_rescan_delay")]
     pub auto_rescan_delay: String,
+}
+
+impl std::fmt::Debug for Ntfy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ntfy")
+            .field("url", &self.url)
+            .field("topic", &self.topic)
+            .field("reminder", &self.reminder)
+            .field("token", &"[redacted]")
+            .field("callback_url", &self.callback_url)
+            .field(
+                "callback_token",
+                &self.callback_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("auto_rescan_delay", &self.auto_rescan_delay)
+            .finish()
+    }
 }
 
 fn default_auto_rescan_delay() -> String {
@@ -121,8 +141,7 @@ impl Settings {
             .add_source(File::with_name(&env_config).required(false))
             .add_source(Environment::with_prefix("slackwatch"))
             .build()?;
-        //print config
-        println!("{:?}", s);
+        // Never log `s`: it holds every source's raw values, tokens included.
         s.try_deserialize::<Settings>()
     }
     //add clone
@@ -189,6 +208,29 @@ mod tests {
         //remove conflicting env var ones for now
         assert_eq!(settings.system.data_dir, "/tmp/data");
 //        assert_eq!(settings.gitops[0].name, "example-repo");
+    }
+
+    #[test]
+    fn tokens_are_read_but_never_logged_or_serialized() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "notifications": { "ntfy": {
+                "url": "http://ntfy.example.com",
+                "topic": "updates",
+                "reminder": "24h",
+                "token": "ntfy-secret",
+                "callback_token": "callback-secret",
+            }},
+        }))
+        .expect("valid settings");
+        let ntfy = settings.notifications.as_ref().unwrap().ntfy.as_ref().unwrap();
+        assert_eq!(ntfy.token, "ntfy-secret");
+        assert_eq!(ntfy.callback_token.as_deref(), Some("callback-secret"));
+
+        let json = serde_json::to_string(&settings).unwrap();
+        for output in [format!("{settings:?}"), format!("{settings:#?}"), json] {
+            assert!(output.contains("http://ntfy.example.com"), "{output}");
+            assert!(!output.contains("-secret"), "{output}");
+        }
     }
 
     #[test]
