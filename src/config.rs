@@ -20,6 +20,7 @@ impl Default for System {
             registry_max_pages: DEFAULT_REGISTRY_MAX_PAGES,
             auto_upgrade_enabled: default_auto_upgrade_enabled(),
             digest_check_enabled: default_digest_check_enabled(),
+            poll_overrides_enabled: default_poll_overrides_enabled(),
         }
     }
 }
@@ -47,6 +48,9 @@ pub struct System {
     /// Master switch for the digest annotation policy and check.
     #[serde(default = "default_digest_check_enabled")]
     pub digest_check_enabled: bool,
+    /// Master switch for per-workload polling overrides set from the UI.
+    #[serde(default = "default_poll_overrides_enabled")]
+    pub poll_overrides_enabled: bool,
 }
 
 fn default_schedule() -> String {
@@ -69,6 +73,10 @@ fn default_auto_upgrade_enabled() -> bool {
 }
 
 fn default_digest_check_enabled() -> bool {
+    true
+}
+
+fn default_poll_overrides_enabled() -> bool {
     true
 }
 
@@ -369,6 +377,25 @@ mod tests {
         writeln!(file, "[system]\ndigest_check_enabled = false").unwrap();
         let settings = Settings::new().expect("Settings should load successfully");
         assert!(!settings.system.digest_check_enabled);
+    }
+
+    #[test]
+    fn test_poll_overrides_enabled_defaults_and_overrides() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        clear_env();
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut file = File::create(&config_path).unwrap();
+        writeln!(file, "[system]\nschedule = \"0 0 * * * *\"").unwrap();
+        std::env::set_var("SLACKWATCH_CONFIG", config_path.to_str().unwrap());
+        let settings = Settings::new().expect("Settings should load successfully");
+        assert!(settings.system.poll_overrides_enabled);
+        assert!(System::default().poll_overrides_enabled);
+
+        let mut file = File::create(&config_path).unwrap();
+        writeln!(file, "[system]\npoll_overrides_enabled = false").unwrap();
+        let settings = Settings::new().expect("Settings should load successfully");
+        assert!(!settings.system.poll_overrides_enabled);
     }
 
     #[test]
