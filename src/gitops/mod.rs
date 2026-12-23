@@ -174,19 +174,23 @@ struct EditCount {
     changed: usize,
 }
 
-fn edit_files(local_path: &Path, workload: &Workload) {
+/// Set `workload`'s image to its `latest_version` in its manifests below
+/// `local_path`. Returns the manifest directory searched and the count.
+fn edit_files(local_path: &Path, workload: &Workload) -> (PathBuf, EditCount) {
     let base_image = extract_base_image(&workload.image);
     let new_image = format!("{}:{}", base_image, workload.latest_version);
     log::info!("Base image: {base_image}");
     log::info!("New image: {new_image}");
-    edit_images(
-        &manifest_dir(local_path, workload),
+    let dir = manifest_dir(local_path, workload);
+    let count = edit_images(
+        &dir,
         &ImageEdit {
             base_image,
             only_tag: None,
             new_image: &new_image,
         },
     );
+    (dir, count)
 }
 
 /// The value of `line` if it is `key: value`, without quotes or a trailing
@@ -366,18 +370,23 @@ fn stage_changes(repo: &Repository) -> Result<(), git2::Error> {
     Ok(())
 }
 
-fn commit_changes<'a>(
+/// Commit the staged index on top of HEAD. `None`, with no commit, when the
+/// index tree is the same as HEAD's tree.
+fn commit_if_changed<'a>(
     repo: &'a Repository,
     message: &str,
     commit_name: &str,
     commit_email: &str,
-) -> Result<Commit<'a>, git2::Error> {
-    let sig = Signature::now(commit_name, commit_email)?;
+) -> Result<Option<Commit<'a>>, git2::Error> {
     let oid = repo.index()?.write_tree()?;
-    let tree = repo.find_tree(oid)?;
     let parent_commit = find_last_commit(repo)?;
+    if parent_commit.tree_id() == oid {
+        return Ok(None);
+    }
+    let sig = Signature::now(commit_name, commit_email)?;
+    let tree = repo.find_tree(oid)?;
     let commit = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[&parent_commit])?;
-    repo.find_commit(commit)
+    repo.find_commit(commit).map(Some)
 }
 
 fn find_last_commit(repo: &Repository) -> Result<Commit<'_>, git2::Error> {
@@ -430,27 +439,67 @@ async fn run_git_operations_internal(
             );
             continue;
         }
-        let commit_name = gitops_config.commit_name;
-        let commit_email = gitops_config.commit_email;
-        let commit_message = gitops_config.commit_message;
-        let repo_url = gitops_config.repository_url;
-        let name = gitops_config.name;
-        let access_token_env_name = gitops_config.access_token_env_name;
-        let access_token = std::env::var(access_token_env_name).unwrap_or_default();
-        let local_path = Path::new("/tmp/repos/").join(name);
-        log::info!("Running git operations for repository: {}", repo_url);
-        log::info!("Local path: {:?}", local_path);
+        let local_path = Path::new("/tmp/repos/").join(&gitops_config.name);
         delete_local_repo()?;
-        let repo = clone_or_open_repo(&repo_url, &local_path, &access_token)?;
-        log::info!("Cloned Repo Complete");
-        edit_files(&local_path, &workload);
-        stage_changes(&repo)?;
-        commit_changes(&repo, &commit_message, &commit_name, &commit_email)?;
-        push_changes(&repo, &access_token)?;
-        notify_commit(&workload).await?;
+        let pushed = push_version_upgrade(
+            &gitops_config.repository_url,
+            &local_path,
+            &gitops_config,
+            &workload,
+        )?;
+        if pushed {
+            notify_commit(&workload).await?;
+        }
     }
 
     Ok(())
+}
+
+/// Clone `repo_url` into `local_path`, set `workload`'s image to its
+/// `latest_version`, and commit and push the change. `Ok(true)` when a commit
+/// was pushed, `Ok(false)` when the manifests already had the image, and an
+/// error when no manifest uses the image.
+fn push_version_upgrade(
+    repo_url: &str,
+    local_path: &Path,
+    config: &GitopsConfig,
+    workload: &Workload,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
+    log::info!("Running git operations for repository: {}", repo_url);
+    log::info!("Local path: {:?}", local_path);
+    let repo = clone_or_open_repo(repo_url, local_path, &access_token)?;
+    log::info!("Cloned Repo Complete");
+
+    let (dir, count) = edit_files(local_path, workload);
+    let base_image = extract_base_image(&workload.image);
+    if count.matched == 0 {
+        let shown = dir.strip_prefix(local_path).unwrap_or(&dir).display();
+        return Err(format!(
+            "no Deployment, StatefulSet or Helm values in {} use {}",
+            shown, base_image
+        )
+        .into());
+    }
+    let new_image = format!("{}:{}", base_image, workload.latest_version);
+    if count.changed == 0 {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
+    }
+
+    stage_changes(&repo)?;
+    let commit = commit_if_changed(
+        &repo,
+        &config.commit_message,
+        &config.commit_name,
+        &config.commit_email,
+    )?;
+    if commit.is_none() {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
+    }
+    push_changes(&repo, &access_token)?;
+    Ok(true)
 }
 
 /// Pin `workload`'s tag to `digest` in its GitOps repository. `Ok(true)` when
@@ -459,24 +508,49 @@ pub async fn run_digest_pin(
     workload: &Workload,
     digest: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    let new_image = pinned_image(&workload.image, digest)
-        .ok_or_else(|| format!("cannot pin {} to {}", workload.image, digest))?;
-    let base_image = extract_base_image(&workload.image);
-    let reference = Reference::try_from(workload.image.as_str())?;
-    let tag = reference.tag().unwrap_or("latest");
-
     let repo_name = workload.git_ops_repo.as_deref().unwrap_or_default();
     let config = load_settings()?
         .into_iter()
         .find(|config| config.name == repo_name)
         .ok_or_else(|| format!("no [[gitops]] configuration named '{}'", repo_name))?;
-    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
 
     let local_path = Path::new("/tmp/repos/").join(&config.name);
     delete_local_repo()?;
-    let repo = clone_or_open_repo(&config.repository_url, &local_path, &access_token)?;
+    if !push_digest_pin(&config.repository_url, &local_path, &config, workload, digest)? {
+        return Ok(false);
+    }
 
-    let dir = manifest_dir(&local_path, workload);
+    // The commit is pushed: a failed notification must not undo that.
+    let reference = Reference::try_from(workload.image.as_str())?;
+    let tag = reference.tag().unwrap_or("latest");
+    let mut notified = workload.clone();
+    notified.latest_version = format!("{} ({})", tag, short_digest(digest));
+    if let Err(e) = notify_commit(&notified).await {
+        log::error!("Error sending commit notification for {}: {}", workload.name, e);
+    }
+    Ok(true)
+}
+
+/// Clone `repo_url` into `local_path`, pin `workload`'s tag to `digest`, and
+/// commit and push the change. `Ok(true)` when a commit was pushed,
+/// `Ok(false)` when the manifests already had the pin, and an error when no
+/// manifest uses the image on that tag.
+fn push_digest_pin(
+    repo_url: &str,
+    local_path: &Path,
+    config: &GitopsConfig,
+    workload: &Workload,
+    digest: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let new_image = pinned_image(&workload.image, digest)
+        .ok_or_else(|| format!("cannot pin {} to {}", workload.image, digest))?;
+    let base_image = extract_base_image(&workload.image);
+    let reference = Reference::try_from(workload.image.as_str())?;
+    let tag = reference.tag().unwrap_or("latest");
+    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
+    let repo = clone_or_open_repo(repo_url, local_path, &access_token)?;
+
+    let dir = manifest_dir(local_path, workload);
     let count = edit_images(
         &dir,
         &ImageEdit {
@@ -486,7 +560,7 @@ pub async fn run_digest_pin(
         },
     );
     if count.matched == 0 {
-        let shown = dir.strip_prefix(&local_path).unwrap_or(&dir).display();
+        let shown = dir.strip_prefix(local_path).unwrap_or(&dir).display();
         return Err(format!(
             "no Deployment, StatefulSet or Helm values in {} use {}:{}",
             shown, base_image, tag
@@ -499,15 +573,18 @@ pub async fn run_digest_pin(
     }
 
     stage_changes(&repo)?;
-    commit_changes(&repo, &config.commit_message, &config.commit_name, &config.commit_email)?;
-    push_changes(&repo, &access_token)?;
-
-    // The commit is pushed: a failed notification must not undo that.
-    let mut notified = workload.clone();
-    notified.latest_version = format!("{} ({})", tag, short_digest(digest));
-    if let Err(e) = notify_commit(&notified).await {
-        log::error!("Error sending commit notification for {}: {}", workload.name, e);
+    let committed = commit_if_changed(
+        &repo,
+        &config.commit_message,
+        &config.commit_name,
+        &config.commit_email,
+    )?
+    .is_some();
+    if !committed {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
     }
+    push_changes(&repo, &access_token)?;
     Ok(true)
 }
 
@@ -805,5 +882,202 @@ spec:
             let content = fs::read_to_string(temp.path().join(file)).unwrap();
             assert!(content.contains("image: org/app:1.3.0\n"), "{content}");
         }
+    }
+
+    /// A git repo in `dir` with `files` (path, contents) in one commit.
+    fn init_repo(dir: &Path, files: &[(&str, &str)]) -> Repository {
+        let repo = Repository::init(dir).unwrap();
+        for (path, contents) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        stage_changes(&repo).unwrap();
+        {
+            let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+            let sig = Signature::now("Test", "test@example.invalid").unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[]).unwrap();
+        }
+        repo
+    }
+
+    fn head_id(repo: &Repository) -> git2::Oid {
+        find_last_commit(repo).unwrap().id()
+    }
+
+    fn test_config() -> GitopsConfig {
+        GitopsConfig {
+            name: "test-repo".to_string(),
+            repository_url: "https://git.example.invalid/test-repo.git".to_string(),
+            branch: "main".to_string(),
+            commit_name: "Test".to_string(),
+            commit_email: "test@example.invalid".to_string(),
+            access_token_env_name: "SLACKWATCH_TEST_UNSET_TOKEN".to_string(),
+            commit_message: "upgrade".to_string(),
+        }
+    }
+
+    fn upgrade_workload(image: &str, latest_version: &str) -> Workload {
+        Workload {
+            name: "app".to_string(),
+            namespace: "default".to_string(),
+            image: image.to_string(),
+            current_version: String::new(),
+            latest_version: latest_version.to_string(),
+            exclude_pattern: None,
+            include_pattern: None,
+            git_ops_repo: Some("test-repo".to_string()),
+            git_directory: Some("apps/app".to_string()),
+            update_available: UpdateStatus::Available,
+            last_scanned: "now".to_string(),
+            scan_exhausted: "False".to_string(),
+            error: None,
+            auto_upgrade: None,
+            running_digest: None,
+            registry_digest: None,
+            digest_status: crate::models::DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: None,
+        }
+    }
+
+    #[test]
+    fn commit_if_changed_skips_an_unchanged_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path(), &[("a.yaml", "a: 1\n")]);
+        let before = head_id(&repo);
+
+        stage_changes(&repo).unwrap();
+        let commit = commit_if_changed(&repo, "msg", "Test", "test@example.invalid").unwrap();
+
+        assert!(commit.is_none());
+        assert_eq!(head_id(&repo), before);
+    }
+
+    #[test]
+    fn commit_if_changed_commits_a_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path(), &[("a.yaml", "a: 1\n")]);
+        let before = head_id(&repo);
+
+        fs::write(temp.path().join("a.yaml"), "a: 2\n").unwrap();
+        stage_changes(&repo).unwrap();
+        let commit = commit_if_changed(&repo, "msg", "Test", "test@example.invalid")
+            .unwrap()
+            .expect("a commit");
+
+        assert_eq!(commit.parent_id(0).unwrap(), before);
+        assert_eq!(head_id(&repo), commit.id());
+        assert_eq!(commit.message().unwrap(), "msg");
+    }
+
+    /// A bare repo on branch `main` with one commit holding `contents` at
+    /// `apps/app/a.yaml`, the dir `manifest_dir` picks for `upgrade_workload`.
+    fn bare_remote(dir: &Path, contents: &str) -> Repository {
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.bare(true).initial_head("main");
+        let repo = Repository::init_opts(dir, &opts).unwrap();
+        {
+            let mut oid = repo.blob(contents.as_bytes()).unwrap();
+            let mut mode = 0o100644;
+            for name in ["a.yaml", "app", "apps"] {
+                let mut builder = repo.treebuilder(None).unwrap();
+                builder.insert(name, oid, mode).unwrap();
+                oid = builder.write().unwrap();
+                mode = 0o040000;
+            }
+            let tree = repo.find_tree(oid).unwrap();
+            let sig = Signature::now("Test", "test@example.invalid").unwrap();
+            repo.commit(Some("refs/heads/main"), &sig, &sig, "initial", &tree, &[]).unwrap();
+        }
+        repo
+    }
+
+    fn remote_main(remote: &Repository) -> git2::Oid {
+        remote.refname_to_id("refs/heads/main").unwrap()
+    }
+
+    /// Run the version upgrade against a bare remote holding `contents`.
+    /// Returns the remote, its `main` before the run, and the result.
+    fn upgrade_against_remote(
+        contents: &str,
+        workload: &Workload,
+    ) -> (tempfile::TempDir, Repository, git2::Oid, Result<bool, String>) {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = bare_remote(remote_dir.path(), contents);
+        let before = remote_main(&remote);
+        let clone_dir = tempfile::tempdir().unwrap();
+        let local_path = clone_dir.path().join("clone");
+        let url = remote_dir.path().to_str().unwrap().to_string();
+        let result = push_version_upgrade(&url, &local_path, &test_config(), workload)
+            .map_err(|e| e.to_string());
+        (remote_dir, remote, before, result)
+    }
+
+    #[test]
+    fn version_upgrade_fails_when_no_manifest_matches() {
+        let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+        let other = manifest("Deployment", "org/other:1.0.0");
+
+        let (_dir, remote, before, result) = upgrade_against_remote(&other, &workload);
+
+        let err = result.unwrap_err();
+        assert_eq!(err, "no Deployment, StatefulSet or Helm values in apps/app use org/app");
+        assert_eq!(remote_main(&remote), before);
+    }
+
+    #[test]
+    fn version_upgrade_skips_when_already_on_target() {
+        let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+        let current = manifest("StatefulSet", "org/app:1.1.0");
+
+        let (_dir, remote, before, result) = upgrade_against_remote(&current, &workload);
+
+        assert_eq!(result, Ok(false));
+        assert_eq!(remote_main(&remote), before);
+    }
+
+    #[test]
+    fn version_upgrade_pushes_one_commit_with_the_new_image() {
+        let workload = upgrade_workload("org/app:1.0.0", "1.1.0");
+        let old = manifest("Deployment", "org/app:1.0.0");
+
+        let (_dir, remote, before, result) = upgrade_against_remote(&old, &workload);
+
+        assert_eq!(result, Ok(true));
+        let head = remote.find_commit(remote_main(&remote)).unwrap();
+        assert_eq!(head.parent_ids().collect::<Vec<_>>(), vec![before]);
+        assert_eq!(head.message().unwrap(), "upgrade");
+        let entry = head.tree().unwrap().get_path(Path::new("apps/app/a.yaml")).unwrap();
+        let blob = remote.find_blob(entry.id()).unwrap();
+        let content = std::str::from_utf8(blob.content()).unwrap();
+        assert!(content.contains("image: org/app:1.1.0\n"), "{content}");
+    }
+
+    #[test]
+    fn digest_pin_makes_no_commit_when_already_pinned() {
+        let digest = sha('b');
+        let workload = upgrade_workload("org/app:latest", "latest");
+        let pinned = manifest("Deployment", &format!("org/app:latest@{digest}"));
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = bare_remote(remote_dir.path(), &pinned);
+        let before = remote_main(&remote);
+        let clone_dir = tempfile::tempdir().unwrap();
+        let local_path = clone_dir.path().join("clone");
+        let url = remote_dir.path().to_str().unwrap();
+
+        let result = push_digest_pin(url, &local_path, &test_config(), &workload, &digest)
+            .map_err(|e| e.to_string());
+
+        assert_eq!(result, Ok(false));
+        assert_eq!(remote_main(&remote), before);
+        let clone = Repository::open(&local_path).unwrap();
+        let clone_head = head_id(&clone);
+        assert_eq!(clone_head, before);
+        stage_changes(&clone).unwrap();
+        let commit = commit_if_changed(&clone, "upgrade", "Test", "test@example.invalid").unwrap();
+        assert!(commit.is_none());
+        assert_eq!(head_id(&clone), clone_head);
+        assert_eq!(remote_main(&remote), before);
     }
 }

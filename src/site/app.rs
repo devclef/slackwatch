@@ -368,8 +368,13 @@ async fn upgrade_workload(workload: Workload) -> Result<(), ServerFnError> {
     log::info!("upgrade_workload: {:?}", workload);
     println!("upgrade_workload");
        use crate::gitops::run_git_operations;
-    let result = run_git_operations(workload).await;
-    Ok(result.unwrap())
+    match run_git_operations(workload).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            log::error!("Failed to upgrade workload: {}", e);
+            Err(ServerFnError::new(&format!("Failed to upgrade workload: {}", e)))
+        }
+    }
 }
 
 #[server]
