@@ -83,4 +83,29 @@ describe('WorkloadCard digest', () => {
       expect(container.querySelector('.auto-upgrade-policy')).toBeNull();
     }
   });
+
+  it('renders the polling control only when polling is given', () => {
+    const limits = {
+      enabled: true,
+      min_minutes: 5,
+      max_minutes: 1440,
+      default_expiry_hours: 24,
+      min_expiry_hours: 1,
+      max_expiry_hours: 720,
+    };
+    const workload = makeWorkload({ auto_upgrade: 'minor', scan_exhausted: 'true' });
+    const without = render(<WorkloadCard workload={workload} />);
+    expect(without.container.querySelector('.poll-override')).toBeNull();
+    without.unmount();
+
+    const { container } = render(
+      <WorkloadCard workload={workload} polling={{ override: null, limits, onChange: vi.fn() }} />,
+    );
+    const control = container.querySelector('.poll-override');
+    expect(control).not.toBeNull();
+    const badge = container.querySelector('.auto-upgrade-policy')!;
+    const exhausted = container.querySelector('.scan-exhausted')!;
+    expect(badge.compareDocumentPosition(control!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(control!.compareDocumentPosition(exhausted) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });

@@ -1,13 +1,20 @@
 import React, { useState } from 'react';
-import { Workload } from '../types';
+import { PollOverride, PollOverrides, Workload } from '../types';
 import { api } from '../api';
+import { PollOverrideControl } from './PollOverrideControl';
 
 interface WorkloadCardProps {
   workload: Workload;
   onUpdate?: () => void;
+  /** Polling state for this card; without it no polling control is shown. */
+  polling?: {
+    override: PollOverride | null;
+    limits: Omit<PollOverrides, 'overrides'>;
+    onChange: () => void;
+  };
 }
 
-export const WorkloadCard: React.FC<WorkloadCardProps> = ({ workload, onUpdate }) => {
+export const WorkloadCard: React.FC<WorkloadCardProps> = ({ workload, onUpdate, polling }) => {
   const [isLoading, setIsLoading] = useState(false);
 
   const handleRefresh = async () => {
@@ -65,6 +72,15 @@ return (
       )}
       {workload.digest_policy?.trim().toLowerCase() === 'upgrade' && (
         <div className="auto-upgrade-policy">Auto-upgrade: on rebuild</div>
+      )}
+      {polling && (
+        <PollOverrideControl
+          namespace={workload.namespace}
+          name={workload.name}
+          override={polling.override}
+          limits={polling.limits}
+          onChange={polling.onChange}
+        />
       )}
        {workload.scan_exhausted === 'true' && (
          <div className="scan-exhausted">Scan Exhausted</div>
