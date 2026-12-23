@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::models::{PollOverride, Workload};
 use crate::config::{Settings, DEFAULT_REGISTRY_MAX_PAGES};
 use crate::database::client::{
-    delete_poll_override_with, last_stored_workload_with, list_poll_overrides_with,
+    delete_poll_override_with, last_stored_workload_with, list_poll_overrides_with, open_db,
     upsert_poll_override_with,
 };
 use crate::services::poll_override::{
@@ -502,7 +502,7 @@ fn into_response(reply: ApiReply) -> warp::reply::Response {
 
 /// Opens the app database, or a 500 reply saying why it could not.
 fn open_database() -> Result<Connection, ApiReply> {
-    Connection::open("data.db").map_err(|e| {
+    open_db().map_err(|e| {
         error_reply(
             warp::http::StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to open the database: {}", e),

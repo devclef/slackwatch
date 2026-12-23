@@ -62,12 +62,12 @@ fn db_path() -> &'static Path {
     DB_PATH.get().map(PathBuf::as_path).unwrap_or(Path::new(DB_FILE))
 }
 
-fn open() -> Result<Connection> {
+pub(crate) fn open_db() -> Result<Connection> {
     Connection::open(db_path())
 }
 
 pub fn create_table_if_not_exist() -> Result<()> {
-    let conn = open()?;
+    let conn = open_db()?;
     create_tables(&conn)
 }
 
@@ -163,7 +163,7 @@ pub fn latest_digest_observation(
     namespace: &str,
     image: &str,
 ) -> Result<Option<DigestObservation>> {
-    let conn = open()?;
+    let conn = open_db()?;
     latest_digest_observation_with(&conn, name, namespace, image)
 }
 
@@ -198,7 +198,7 @@ pub fn record_digest_observation(
     image: &str,
     observation: &DigestObservation,
 ) -> Result<()> {
-    let conn = open()?;
+    let conn = open_db()?;
     record_digest_observation_with(&conn, name, namespace, image, observation)
 }
 
@@ -271,7 +271,7 @@ fn workload_from_row(row: &rusqlite::Row<'_>) -> Result<Workload> {
 }
 
 pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
-    let conn = open()?;
+    let conn = open_db()?;
     return_workload_with(&conn, &name, &namespace)
 }
 
@@ -281,7 +281,7 @@ fn return_workload_with(conn: &Connection, name: &str, namespace: &str) -> Resul
 
 /// The newest stored scan of this workload, or None if it was never scanned.
 pub fn last_stored_workload(name: &str, namespace: &str) -> Result<Option<Workload>> {
-    let conn = open()?;
+    let conn = open_db()?;
     last_stored_workload_with(&conn, name, namespace)
 }
 
@@ -299,7 +299,7 @@ pub(crate) fn last_stored_workload_with(
 }
 
 pub fn return_all_workloads() -> Result<Vec<Workload>> {
-    let conn = open()?;
+    let conn = open_db()?;
     return_all_workloads_with(&conn)
 }
 
@@ -334,7 +334,7 @@ impl FromSql for UpdateStatus {
 }
 
 pub fn get_latest_scan_id() -> std::result::Result<i32, Error> {
-    let conn = open()?;
+    let conn = open_db()?;
     let mut stmt = conn.prepare("SELECT MAX(scan_id) FROM workloads")?;
     let mut scan_id_iter = stmt.query_map([], |row| row.get(0))?;
 
@@ -345,7 +345,7 @@ pub fn get_latest_scan_id() -> std::result::Result<i32, Error> {
 }
 
 pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
-    let conn = open()?;
+    let conn = open_db()?;
     insert_workload_with(&conn, workload, scan_id)
 }
 
@@ -393,7 +393,7 @@ pub fn record_auto_upgrade(
     status: &str,
     error: Option<&str>,
 ) -> Result<()> {
-    let conn = open()?;
+    let conn = open_db()?;
     record_auto_upgrade_with(&conn, workload, to_version, status, error)
 }
 
@@ -424,7 +424,7 @@ fn record_auto_upgrade_with(
 /// workload. Used to avoid re-committing the same tag while the GitOps tool
 /// has not rolled it out yet, and to respect deliberate rollbacks.
 pub fn auto_upgrade_already_applied(name: &str, namespace: &str, to_version: &str) -> Result<bool> {
-    let conn = open()?;
+    let conn = open_db()?;
     auto_upgrade_already_applied_with(&conn, name, namespace, to_version)
 }
 
@@ -445,7 +445,7 @@ fn auto_upgrade_already_applied_with(
 /// The image of the newest successful digest upgrade of this workload whose
 /// image starts with `prefix` (`<repository>:<tag>@`).
 pub fn last_applied_image(name: &str, namespace: &str, prefix: &str) -> Result<Option<String>> {
-    let conn = open()?;
+    let conn = open_db()?;
     last_applied_image_with(&conn, name, namespace, prefix)
 }
 
@@ -483,7 +483,7 @@ fn poll_override_from_row(row: &rusqlite::Row<'_>) -> Result<PollOverride> {
 
 /// Every stored override, expired or not, ordered by namespace, then name.
 pub fn list_poll_overrides() -> Result<Vec<PollOverride>> {
-    let conn = open()?;
+    let conn = open_db()?;
     list_poll_overrides_with(&conn)
 }
 
@@ -543,7 +543,7 @@ pub(crate) fn delete_poll_override_with(conn: &Connection, name: &str, namespace
 /// override the user saved again meanwhile is kept (R4.7). `true` when a row
 /// was deleted.
 pub fn delete_expired_poll_override(name: &str, namespace: &str, expires_at: &str) -> Result<bool> {
-    let conn = open()?;
+    let conn = open_db()?;
     delete_expired_poll_override_with(&conn, name, namespace, expires_at)
 }
 
@@ -563,7 +563,7 @@ fn delete_expired_poll_override_with(
 /// Record that an override poll finished at `at`, with its error or `None`.
 /// Changes nothing when the override was removed meanwhile (R3.3).
 pub fn mark_poll_override_polled(name: &str, namespace: &str, at: &str, error: Option<&str>) -> Result<()> {
-    let conn = open()?;
+    let conn = open_db()?;
     mark_poll_override_polled_with(&conn, name, namespace, at, error)
 }
 
