@@ -276,13 +276,26 @@ pub fn return_workload(name: String, namespace: String) -> Result<Workload> {
 }
 
 fn return_workload_with(conn: &Connection, name: &str, namespace: &str) -> Result<Workload> {
-    let mut stmt = conn.prepare("SELECT * FROM workloads WHERE name = ?1 AND namespace = ?2")?;
-    let mut workload = stmt.query_map([name, namespace], workload_from_row)?;
-    if let Some(w) = workload.next() {
-        w
-    } else {
-        Err(rusqlite::Error::QueryReturnedNoRows)
-    }
+    last_stored_workload_with(conn, name, namespace)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// The newest stored scan of this workload, or None if it was never scanned.
+pub fn last_stored_workload(name: &str, namespace: &str) -> Result<Option<Workload>> {
+    let conn = open()?;
+    last_stored_workload_with(&conn, name, namespace)
+}
+
+pub(crate) fn last_stored_workload_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+) -> Result<Option<Workload>> {
+    conn.query_row(
+        "SELECT * FROM workloads WHERE name = ?1 AND namespace = ?2 ORDER BY id DESC LIMIT 1",
+        [name, namespace],
+        workload_from_row,
+    )
+    .optional()
 }
 
 pub fn return_all_workloads() -> Result<Vec<Workload>> {
@@ -1092,6 +1105,46 @@ mod tests {
         ]
         .map(|(ns, n, v)| (ns.to_string(), n.to_string(), v.to_string()));
         assert_eq!(listed(&conn), expected);
+    }
+
+    fn stored_versions_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        insert_workload_with(&conn, &named("app", "ns-a", "1.0.0"), 1).unwrap();
+        insert_workload_with(&conn, &named("app", "ns-a", "2.0.0"), 2).unwrap();
+        insert_workload_with(&conn, &named("app", "ns-b", "9.0.0"), 3).unwrap();
+        conn
+    }
+
+    #[test]
+    fn last_stored_workload_returns_newest_row() {
+        let conn = stored_versions_db();
+        let w = last_stored_workload_with(&conn, "app", "ns-a").unwrap().unwrap();
+        assert_eq!(
+            (w.namespace.as_str(), w.latest_version.as_str()),
+            ("ns-a", "2.0.0")
+        );
+    }
+
+    #[test]
+    fn last_stored_workload_is_none_when_never_scanned() {
+        let conn = stored_versions_db();
+        assert!(last_stored_workload_with(&conn, "app", "ns-c").unwrap().is_none());
+        assert!(last_stored_workload_with(&conn, "other", "ns-a").unwrap().is_none());
+    }
+
+    #[test]
+    fn return_workload_returns_newest_row() {
+        let conn = stored_versions_db();
+        let w = return_workload_with(&conn, "app", "ns-a").unwrap();
+        assert_eq!(
+            (w.namespace.as_str(), w.latest_version.as_str()),
+            ("ns-a", "2.0.0")
+        );
+        assert!(matches!(
+            return_workload_with(&conn, "missing", "ns-a"),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
     }
 
     #[test]
