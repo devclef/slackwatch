@@ -42,18 +42,21 @@ SlackWatch is a Kubernetes tool that monitors container image versions and autom
 
 | Module | Purpose |
 |--------|---------|
-| `main.rs` | Entry point — initializes settings, creates SQLite DB, spawns scheduler, starts API server |
-| `api.rs` | REST API routes (warp filters) — workloads CRUD, settings, schedule info |
+| `main.rs` | Entry point — initializes settings, creates SQLite DB, spawns the scheduler and the polling-override poller, starts API server |
+| `api.rs` | REST API routes (warp filters) — workloads CRUD, settings, schedule info, polling overrides (`/api/poll-overrides`) |
 | `config.rs` | Settings loading from TOML file, YAML file, or `SLACKWATCH_*` env vars |
 | `kubernetes/client.rs` | Lists pods via kube crate, extracts workloads from pod annotations |
-| `repocheck/repocheck.rs` | Fetches image tags from OCI registries via oci_distribution |
+| `repocheck/mod.rs` | Fetches image tags from OCI registries via oci_distribution |
 | `services/workloads.rs` | Core logic: tag parsing, semver comparison, include/exclude regex filtering |
 | `services/auto_upgrade.rs` | Auto-upgrade policies (`slackwatch.autoupgrade`), target selection, applying via GitOps |
 | `services/scheduler.rs` | Cron-based scheduler (cron crate) that periodically refreshes all workloads |
-| `gitops/gitops.rs` | Clones GitOps repo, edits YAML manifests (Deployment/StatefulSet), commits and pushes |
+| `services/refresh.rs` | Single-flight background runner and progress status for full scans |
+| `services/digest.rs` | Same-tag rebuild check (`slackwatch.digest`): registry digest lookup, change evaluation, digest upgrade target |
+| `services/poll_override.rs` | Per-workload polling overrides set from the UI: validation, expiry, due polls, and the poller loop (`run_poll_overrides`) |
+| `gitops/mod.rs` | Clones GitOps repo, edits YAML manifests (Deployment/StatefulSet), commits and pushes |
 | `notifications/ntfy.rs` | Sends notifications via ntfy (update available + commit confirmation) |
 | `database/client.rs` | SQLite persistence via rusqlite — stores scan history |
-| `models/models.rs` | Domain types: `Workload`, `UpdateStatus`, `ApiResponse` |
+| `models/mod.rs` | Domain types: `Workload`, `UpdateStatus`, digest types, `PollOverride` |
 
 ### Workload discovery
 
@@ -63,6 +66,7 @@ Workloads are discovered from Kubernetes pods. A pod is watched if it has the an
 - `slackwatch.repo` — name matching a `[[gitops]]` config entry for auto-upgrade
 - `slackwatch.directory` — subdirectory in the GitOps repo to search
 - `slackwatch.autoupgrade` — auto-upgrade policy: `patch`, `minor`, `major`, or `none` (default). Logic in `services/auto_upgrade.rs`; attempts are recorded in the `auto_upgrades` table so a tag is committed once per workload. Global kill switch: `system.auto_upgrade_enabled`
+- `slackwatch.digest` — same-tag rebuild check: `notify` (default), `upgrade` (also commit a `repo:tag@sha256:…` pin through GitOps), or `off`. Logic in `services/digest.rs`; observations are stored in the `digest_observations` table. Global switch: `system.digest_check_enabled`; `upgrade` commits also obey `system.auto_upgrade_enabled`
 
 ### Configuration
 
@@ -139,3 +143,4 @@ mdbook build
 - A full scan fetches each repository's tag list once, even when several workloads use the same image (`TagCache` in `services/workloads.rs`).
 - Registry rate limits (429) are handled by an adaptive per-registry delay in `repocheck/mod.rs` (`Pace`): it doubles on each 429 (250ms up to 8s), decays 10% per successful page, and is shared by all images on the same registry. An image is given up on only after 7 consecutive 429s on one page.
 - The database stores full scan history (not just latest), enabling trend tracking across scans.
+- A workload can be polled more often than `system.schedule` with a polling override set from its card in the UI (spec 03). Overrides live in the `poll_overrides` table and expire after 12 hours by default. The poller (`run_poll_overrides`) runs beside the scheduler, checks every 15 s, polls one workload at a time with the Refresh scan, never during a full scan, and only notifies updates that are new since the last stored scan. Global switch: `system.poll_overrides_enabled`. See `docs/workload_polling.md`.
