@@ -32,6 +32,28 @@ default: `0 0 9-22/2 * * *`
 
 description: The `schedule` is a cron expression that defines when slackwatch should run. The default value is every 2 hours between 9am and 10pm.
 
+A full scan runs in the background, and only one runs at a time. If a scan is still running when the schedule fires, the scheduled run is skipped and logged as `Scan already in progress, skipping scheduled run`.
+
+You can also start a full scan by hand:
+
+- `POST /api/workloads/refresh-all` starts a full scan and answers at once with HTTP 202 and the scan status. If a scan is already running, it does not start another and returns that scan's status. Closing the browser does not stop the scan.
+- `GET /api/workloads/refresh-all` returns the status of the latest full scan with HTTP 200.
+
+The status is JSON:
+
+```json
+{
+  "running": true,
+  "scanned": 3,
+  "total": 12,
+  "started_at": "2026-01-01T09:00:00+00:00",
+  "finished_at": null,
+  "error": null
+}
+```
+
+`scanned` and `total` count workloads. `error` holds the failure message when the last scan failed, and is `null` otherwise.
+
 --- 
 
 #### data_dir

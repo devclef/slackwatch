@@ -9,6 +9,7 @@ use crate::services::auto_upgrade::{
     apply_auto_upgrade, apply_digest_upgrade, select_auto_upgrade_target, AutoUpgradeOutcome, AutoUpgradePolicy,
 };
 use crate::services::digest::{check_digest, digest_upgrade_target, DigestCache};
+use crate::services::refresh::{start_full_scan, RefreshState, RefreshStatus};
 use regex::Regex;
 use std::collections::HashMap;
 use semver::Version;
@@ -37,9 +38,24 @@ pub async fn update_single_workload(current_workload: Workload, max_pages: usize
     Ok(())
 }
 
-pub async fn fetch_and_update_all_watched(max_pages: usize) -> Result<(), String> {
+/// Starts a full scan of all watched workloads in the background, unless
+/// one is already running. See [`start_full_scan`].
+pub fn start_full_refresh(state: &RefreshState, max_pages: usize) -> (bool, RefreshStatus) {
+    let progress = state.clone();
+    start_full_scan(state, move || async move {
+        fetch_and_update_all_watched(max_pages, &progress)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    })
+}
+
+pub async fn fetch_and_update_all_watched(
+    max_pages: usize,
+    progress: &RefreshState,
+) -> Result<(), String> {
     let workloads = find_enabled_workloads().await.map_err(|e| e.to_string())?;
     log::info!("Found {} workloads", workloads.len());
+    progress.set_total(workloads.len());
 
     let scan_id = get_latest_scan_id().unwrap_or(0) + 1;
     let mut results: Vec<ScanResult> = Vec::new();
@@ -58,6 +74,7 @@ pub async fn fetch_and_update_all_watched(max_pages: usize) -> Result<(), String
             digest_changes.push(change);
         }
         store_scan(&result.workload, scan_id)?;
+        progress.inc_scanned();
         results.push(result);
     }
 

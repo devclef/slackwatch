@@ -389,9 +389,11 @@ async fn update_workload(workload: Workload) -> Result<(), ServerFnError> {
 
 #[server]
 async fn refresh_all() -> Result<(), ServerFnError> {
-    use crate::services::workloads::fetch_and_update_all_watched;
-    let result = fetch_and_update_all_watched().await;
-    Ok(result.unwrap())
+    use crate::config::DEFAULT_REGISTRY_MAX_PAGES;
+    use crate::services::refresh::RefreshState;
+    use crate::services::workloads::start_full_refresh;
+    start_full_refresh(RefreshState::global(), DEFAULT_REGISTRY_MAX_PAGES);
+    Ok(())
 }
 
 
