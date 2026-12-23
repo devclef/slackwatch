@@ -6,9 +6,9 @@ use crate::models::{DigestChange, UpdateStatus, Workload};
 use crate::notifications::ntfy::{send_batch_notification, send_digest_notification};
 use crate::repocheck::{get_tags_for_image, repository_key};
 use crate::services::auto_upgrade::{
-    apply_auto_upgrade, select_auto_upgrade_target, AutoUpgradeOutcome, AutoUpgradePolicy,
+    apply_auto_upgrade, apply_digest_upgrade, select_auto_upgrade_target, AutoUpgradeOutcome, AutoUpgradePolicy,
 };
-use crate::services::digest::{check_digest, DigestCache};
+use crate::services::digest::{check_digest, digest_upgrade_target, DigestCache};
 use regex::Regex;
 use std::collections::HashMap;
 use semver::Version;
@@ -141,8 +141,12 @@ fn store_scan(workload: &Workload, scan_id: i32) -> Result<(), String> {
 /// of the notification (the commit notification already covers it); one
 /// auto-upgraded to an older-than-latest version stays in, so the user can
 /// still take the bigger jump manually.
+///
+/// A workload without a version target may instead be pinned to a rebuilt
+/// image (`slackwatch.digest: upgrade`).
 async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>) {
     let mut updates_available: Vec<Workload> = Vec::new();
+    let mut upgraded: Vec<(String, String, String)> = Vec::new();
 
     for result in results {
         let workload = result.workload;
@@ -154,6 +158,14 @@ async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>
             );
             if handled && target == workload.latest_version {
                 continue;
+            }
+        } else if let Some(digest) = digest_upgrade_target(&workload) {
+            if apply_digest_upgrade(&workload, &digest).await == AutoUpgradeOutcome::Applied {
+                upgraded.push((
+                    workload.name.clone(),
+                    workload.namespace.clone(),
+                    workload.image.clone(),
+                ));
             }
         }
         if workload.update_available == UpdateStatus::Available {
@@ -168,6 +180,7 @@ async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>
             .unwrap_or_else(|e| log::error!("Error sending batch notification: {}", e));
     }
 
+    let digest_changes = without_upgraded(digest_changes, &upgraded);
     if !digest_changes.is_empty() {
         send_digest_notification(&digest_changes)
             .await
@@ -175,6 +188,21 @@ async fn finish_scan(results: Vec<ScanResult>, digest_changes: Vec<DigestChange>
     }
 }
 
+/// The changes not covered by a commit made in this scan. `upgraded` holds the
+/// name, namespace and image of each workload that was committed.
+fn without_upgraded(
+    changes: Vec<DigestChange>,
+    upgraded: &[(String, String, String)],
+) -> Vec<DigestChange> {
+    changes
+        .into_iter()
+        .filter(|change| {
+            !upgraded.iter().any(|(name, namespace, image)| {
+                *name == change.name && *namespace == change.namespace && *image == change.image
+            })
+        })
+        .collect()
+}
 
 pub async fn test_call() {
     let workloads = find_enabled_workloads().await.unwrap();
@@ -433,6 +461,32 @@ let workload = Workload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_upgraded_drops_only_committed_changes() {
+        let change = |name: &str, namespace: &str, image: &str| DigestChange {
+            name: name.to_string(),
+            namespace: namespace.to_string(),
+            image: image.to_string(),
+            previous: "sha256:old".to_string(),
+            current: "sha256:new".to_string(),
+            running: crate::models::RunningState::OnOldBuild,
+        };
+        let kept = vec![
+            change("other", "default", "org/app:latest"),
+            change("app", "staging", "org/app:latest"),
+            change("app", "default", "org/app:dev"),
+        ];
+        let mut changes = kept.clone();
+        changes.insert(1, change("app", "default", "org/app:latest"));
+        let upgraded = [(
+            "app".to_string(),
+            "default".to_string(),
+            "org/app:latest".to_string(),
+        )];
+
+        assert_eq!(without_upgraded(changes, &upgraded), kept);
+    }
 
     fn parse(tag: &str) -> Option<Version> {
         parse_version_loose(tag)

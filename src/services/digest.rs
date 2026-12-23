@@ -3,9 +3,10 @@ use std::str::FromStr;
 
 use crate::database::client::{latest_digest_observation, record_digest_observation};
 use crate::models::{
-    DigestChange, DigestObservation, DigestStatus, RunningState, Workload,
+    is_sha256_digest, DigestChange, DigestObservation, DigestStatus, RunningState, Workload,
 };
 use crate::repocheck::get_digest_for_image;
+use oci_distribution::Reference;
 
 /// Whether the digest check runs for a workload, set per workload via the
 /// `slackwatch.digest` annotation.
@@ -13,6 +14,8 @@ use crate::repocheck::get_digest_for_image;
 pub enum DigestPolicy {
     /// Check the registry digest and notify when the image is rebuilt.
     Notify,
+    /// Check, notify, and commit the new digest to the GitOps repository.
+    Upgrade,
     /// Skip the digest check for this workload.
     Off,
 }
@@ -23,9 +26,10 @@ impl FromStr for DigestPolicy {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "notify" | "on" | "true" => Ok(DigestPolicy::Notify),
+            "upgrade" => Ok(DigestPolicy::Upgrade),
             "off" | "none" | "false" | "disabled" => Ok(DigestPolicy::Off),
             _ => Err(format!(
-                "Invalid slackwatch.digest value '{}': expected notify or off",
+                "Invalid slackwatch.digest value '{}': expected notify, upgrade or off",
                 s
             )),
         }
@@ -144,7 +148,7 @@ pub async fn check_digest(
             return None;
         }
         Ok(DigestPolicy::Off) => return None,
-        Ok(DigestPolicy::Notify) => {}
+        Ok(DigestPolicy::Notify | DigestPolicy::Upgrade) => {}
     }
 
     let fetched = match cache.get(&workload.image) {
@@ -246,10 +250,38 @@ pub async fn check_digest(
     }
 }
 
+/// The registry digest this workload should be pinned to, if its
+/// `slackwatch.digest` policy is `upgrade` and it is not there yet.
+///
+/// Compares what the workload runs with what the registry serves now, rather
+/// than relying on a detected change: each pin alters the image string and so
+/// starts a new baseline, which would hide a rebuild made during a rollout.
+pub fn digest_upgrade_target(workload: &Workload) -> Option<String> {
+    let policy = DigestPolicy::from_annotation(workload.digest_policy.as_deref());
+    if policy != Ok(DigestPolicy::Upgrade) {
+        return None;
+    }
+    let registry = workload
+        .registry_digest
+        .as_deref()
+        .filter(|digest| is_sha256_digest(digest))?;
+    let reference = Reference::try_from(workload.image.as_str()).ok()?;
+    reference.tag()?;
+
+    // A pin decides on its own: some runtimes report a platform digest, which
+    // never equals the index digest the registry serves.
+    let behind = match (reference.digest(), workload.running_digest.as_deref()) {
+        (Some(pin), _) => pin != registry,
+        (None, Some(running)) => running != registry,
+        (None, None) => workload.digest_status == DigestStatus::Changed,
+    };
+    behind.then(|| registry.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        check_digest, evaluate_digest, DigestCache, DigestEvaluation, DigestPolicy, DigestRecord,
+        check_digest, digest_upgrade_target, evaluate_digest, DigestCache, DigestEvaluation, DigestPolicy, DigestRecord,
     };
     use crate::models::{DigestObservation, DigestStatus, UpdateStatus, Workload};
 
@@ -328,14 +360,95 @@ mod tests {
     }
 
     #[test]
+    fn policy_parses_upgrade() {
+        for value in ["upgrade", " Upgrade "] {
+            assert_eq!(
+                DigestPolicy::from_annotation(Some(value)),
+                Ok(DigestPolicy::Upgrade),
+                "value: {value:?}"
+            );
+        }
+    }
+
+    fn sha(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
+    /// An `upgrade` workload on `image`; the registry serves digest `b`.
+    fn upgrade_workload(image: &str, running: Option<String>) -> Workload {
+        Workload {
+            image: image.to_string(),
+            running_digest: running,
+            registry_digest: Some(sha('b')),
+            digest_status: DigestStatus::Unchanged,
+            ..check_workload(Some("upgrade"), None)
+        }
+    }
+
+    #[test]
+    fn target_is_none_unless_policy_is_upgrade() {
+        let mut w = upgrade_workload("example/app:latest", Some(sha('a')));
+        assert_eq!(digest_upgrade_target(&w), Some(sha('b')));
+        for policy in [None, Some("notify"), Some("true"), Some("off"), Some("bogus")] {
+            w.digest_policy = policy.map(str::to_string);
+            assert_eq!(digest_upgrade_target(&w), None, "policy: {policy:?}");
+        }
+    }
+
+    #[test]
+    fn target_needs_a_valid_registry_digest() {
+        let mut w = upgrade_workload("example/app:latest", Some(sha('a')));
+        for digest in [None, Some("sha256:short"), Some("latest\nimage: evil")] {
+            w.registry_digest = digest.map(str::to_string);
+            assert_eq!(digest_upgrade_target(&w), None, "digest: {digest:?}");
+        }
+    }
+
+    #[test]
+    fn target_is_none_without_a_tag() {
+        let image = format!("example/app@{}", sha('a'));
+        let w = upgrade_workload(&image, Some(sha('a')));
+        assert_eq!(digest_upgrade_target(&w), None);
+    }
+
+    #[test]
+    fn target_follows_pin_and_ignores_running_digest() {
+        let stale = format!("example/app:latest@{}", sha('a'));
+        let w = upgrade_workload(&stale, Some(sha('b')));
+        assert_eq!(digest_upgrade_target(&w), Some(sha('b')));
+
+        let current = format!("example/app:latest@{}", sha('b'));
+        let w = upgrade_workload(&current, Some(sha('c')));
+        assert_eq!(digest_upgrade_target(&w), None);
+    }
+
+    #[test]
+    fn target_compares_running_digest_when_unpinned() {
+        for image in ["example/app:dev", "example/app:1.2.3", "nginx"] {
+            let behind = upgrade_workload(image, Some(sha('a')));
+            assert_eq!(digest_upgrade_target(&behind), Some(sha('b')), "{image}");
+            let current = upgrade_workload(image, Some(sha('b')));
+            assert_eq!(digest_upgrade_target(&current), None, "{image}");
+        }
+    }
+
+    #[test]
+    fn target_needs_a_change_when_running_digest_is_unknown() {
+        let mut w = upgrade_workload("example/app:latest", None);
+        assert_eq!(digest_upgrade_target(&w), None);
+        w.digest_status = DigestStatus::Changed;
+        assert_eq!(digest_upgrade_target(&w), Some(sha('b')));
+    }
+
+    #[test]
     fn policy_rejects_unknown_value() {
         assert_eq!(
             DigestPolicy::from_annotation(Some("sometimes")),
-            Err("Invalid slackwatch.digest value 'sometimes': expected notify or off".to_string())
+            Err("Invalid slackwatch.digest value 'sometimes': expected notify, upgrade or off".to_string())
         );
         assert_eq!(
             DigestPolicy::from_annotation(Some(" Loud ")),
-            Err("Invalid slackwatch.digest value ' Loud ': expected notify or off".to_string())
+            Err("Invalid slackwatch.digest value ' Loud ': expected notify, upgrade or off".to_string())
         );
     }
 
@@ -492,7 +605,7 @@ mod tests {
         assert_cleared_digest_fields(&workload);
         assert_eq!(
             workload.error.as_deref(),
-            Some("Invalid slackwatch.digest value 'sometimes': expected notify or off")
+            Some("Invalid slackwatch.digest value 'sometimes': expected notify, upgrade or off")
         );
     }
 

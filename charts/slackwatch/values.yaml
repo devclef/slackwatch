@@ -6,6 +6,9 @@ image:
   pullPolicy: IfNotPresent
   tag: "latest"
 
+# Annotations for the slackwatch pod, for example to let it watch itself
+podAnnotations: {}
+
 service:
   annotations: {}
   labels: {}

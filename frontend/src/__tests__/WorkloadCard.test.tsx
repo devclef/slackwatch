@@ -68,4 +68,19 @@ describe('WorkloadCard digest', () => {
     expect(container.querySelector('.digest-changed')).toBeNull();
     expect(container.querySelector('.workload-name')!.textContent).toBe('demo');
   });
+
+  it('shows the rebuild badge when digest_policy is upgrade', () => {
+    const { container } = render(
+      <WorkloadCard workload={makeWorkload({ auto_upgrade: 'minor', digest_policy: ' Upgrade ' })} />,
+    );
+    const badges = [...container.querySelectorAll('.auto-upgrade-policy')].map((b) => b.textContent);
+    expect(badges).toEqual(['Auto-upgrade: minor', 'Auto-upgrade: on rebuild']);
+  });
+
+  it('shows no rebuild badge for other digest policies', () => {
+    for (const digest_policy of [undefined, null, '', 'notify', 'off']) {
+      const { container } = render(<WorkloadCard workload={makeWorkload({ digest_policy })} />);
+      expect(container.querySelector('.auto-upgrade-policy')).toBeNull();
+    }
+  });
 });

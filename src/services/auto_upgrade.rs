@@ -1,8 +1,8 @@
 use crate::config::Settings;
 use crate::database::client::{
-    auto_upgrade_already_applied, record_auto_upgrade, AUTO_UPGRADE_FAILED, AUTO_UPGRADE_SUCCESS,
+    auto_upgrade_already_applied, last_applied_image, record_auto_upgrade, AUTO_UPGRADE_FAILED, AUTO_UPGRADE_SUCCESS,
 };
-use crate::gitops::run_git_operations;
+use crate::gitops::{pinned_image, run_digest_pin, run_git_operations};
 use crate::models::Workload;
 use crate::services::workloads::parse_version_loose;
 use semver::Version;
@@ -146,24 +146,8 @@ pub async fn apply_auto_upgrade(workload: &Workload, target: &str) -> AutoUpgrad
         }
     }
 
-    let repo = workload.git_ops_repo.as_deref().unwrap_or_default();
-    if repo.is_empty() {
-        return fail(
-            workload,
-            target,
-            "auto-upgrade requires the slackwatch.repo annotation".to_string(),
-        );
-    }
-    let has_repo_config = settings
-        .gitops
-        .as_ref()
-        .is_some_and(|configs| configs.iter().any(|c| c.name == repo));
-    if !has_repo_config {
-        return fail(
-            workload,
-            target,
-            format!("no [[gitops]] configuration named '{}'", repo),
-        );
+    if let Err(e) = check_gitops_repo(workload, &settings) {
+        return fail(workload, target, e);
     }
 
     log::info!(
@@ -186,6 +170,85 @@ pub async fn apply_auto_upgrade(workload: &Workload, target: &str) -> AutoUpgrad
     }
 }
 
+/// Whether the workload names a GitOps repository that is configured.
+fn check_gitops_repo(workload: &Workload, settings: &Settings) -> Result<(), String> {
+    let repo = workload.git_ops_repo.as_deref().unwrap_or_default();
+    if repo.is_empty() {
+        return Err("auto-upgrade requires the slackwatch.repo annotation".to_string());
+    }
+    let has_repo_config = settings
+        .gitops
+        .as_ref()
+        .is_some_and(|configs| configs.iter().any(|c| c.name == repo));
+    if !has_repo_config {
+        return Err(format!("no [[gitops]] configuration named '{}'", repo));
+    }
+    Ok(())
+}
+
+/// Pin `workload` to `digest` in its GitOps repo, unless auto-upgrades are
+/// globally disabled or this digest is the last one applied for its tag.
+/// Attempts are recorded in `auto_upgrades` with the full pinned image.
+pub async fn apply_digest_upgrade(workload: &Workload, digest: &str) -> AutoUpgradeOutcome {
+    let _guard = AUTO_UPGRADE_LOCK.lock().await;
+
+    let Some(target) = pinned_image(&workload.image, digest) else {
+        let message = format!("cannot pin {} to {}", workload.image, digest);
+        return fail(workload, digest, message);
+    };
+    let settings = match Settings::new() {
+        Ok(s) => s,
+        Err(e) => return fail(workload, &target, format!("Failed to load settings: {}", e)),
+    };
+    if !settings.system.auto_upgrade_enabled {
+        log::info!(
+            "Digest upgrade for {} skipped: system.auto_upgrade_enabled is false",
+            workload.name
+        );
+        return AutoUpgradeOutcome::Disabled;
+    }
+
+    // Only the newest success counts, so a tag that moves back to an earlier
+    // digest is followed while a manual rollback is left alone.
+    let prefix = target.trim_end_matches(digest);
+    match last_applied_image(&workload.name, &workload.namespace, prefix) {
+        Ok(Some(last)) if last == target => {
+            log::info!("{} was already applied for {}", target, workload.name);
+            return AutoUpgradeOutcome::AlreadyApplied;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let message = format!("Failed to read auto-upgrade history: {}", e);
+            return fail(workload, &target, message);
+        }
+    }
+
+    if let Err(e) = check_gitops_repo(workload, &settings) {
+        return fail(workload, &target, e);
+    }
+
+    log::info!(
+        "Auto-upgrading {} ({}) from {} to {}",
+        workload.name,
+        workload.namespace,
+        workload.image,
+        target
+    );
+    match run_digest_pin(workload, digest).await {
+        Ok(committed) => {
+            if let Err(e) = record_auto_upgrade(workload, &target, AUTO_UPGRADE_SUCCESS, None) {
+                log::error!("Failed to record auto-upgrade of {}: {}", workload.name, e);
+            }
+            if committed {
+                AutoUpgradeOutcome::Applied
+            } else {
+                AutoUpgradeOutcome::AlreadyApplied
+            }
+        }
+        Err(e) => fail(workload, &target, format!("GitOps operation failed: {}", e)),
+    }
+}
+
 fn fail(workload: &Workload, target: &str, message: String) -> AutoUpgradeOutcome {
     log::error!(
         "Auto-upgrade of {} to {} failed: {}",
@@ -202,7 +265,58 @@ fn fail(workload: &Workload, target: &str, message: String) -> AutoUpgradeOutcom
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{GitopsConfig, System};
+    use crate::models::{DigestStatus, UpdateStatus};
     use AutoUpgradePolicy::*;
+
+    #[test]
+    fn gitops_repo_check_reports_missing_annotation_and_unknown_repo() {
+        let mut settings = Settings {
+            system: System::default(),
+            notifications: None,
+            gitops: None,
+        };
+        let mut workload = Workload {
+            name: "app".to_string(),
+            exclude_pattern: None,
+            git_ops_repo: None,
+            include_pattern: None,
+            update_available: UpdateStatus::NotAvailable,
+            git_directory: None,
+            image: "example/app:latest".to_string(),
+            last_scanned: "now".to_string(),
+            namespace: "default".to_string(),
+            current_version: "latest".to_string(),
+            latest_version: String::new(),
+            scan_exhausted: "False".to_string(),
+            error: None,
+            auto_upgrade: None,
+            running_digest: None,
+            registry_digest: None,
+            digest_status: DigestStatus::Unknown,
+            digest_changed_at: None,
+            digest_policy: Some("upgrade".to_string()),
+        };
+        assert_eq!(
+            check_gitops_repo(&workload, &settings),
+            Err("auto-upgrade requires the slackwatch.repo annotation".to_string())
+        );
+
+        workload.git_ops_repo = Some("repo".to_string());
+        let unknown = Err("no [[gitops]] configuration named 'repo'".to_string());
+        assert_eq!(check_gitops_repo(&workload, &settings), unknown);
+
+        settings.gitops = Some(vec![GitopsConfig {
+            name: "repo".to_string(),
+            repository_url: "https://git.invalid/repo.git".to_string(),
+            branch: "main".to_string(),
+            commit_name: "test".to_string(),
+            commit_email: "test@example.invalid".to_string(),
+            access_token_env_name: "UNUSED".to_string(),
+            commit_message: "test".to_string(),
+        }]);
+        assert_eq!(check_gitops_repo(&workload, &settings), Ok(()));
+    }
 
     fn tags(list: &[&str]) -> Vec<String> {
         list.iter().map(|t| t.to_string()).collect()

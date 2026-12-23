@@ -36,6 +36,7 @@ fn create_tables(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "workloads", "registry_digest", "TEXT")?;
     add_column_if_missing(conn, "workloads", "digest_status", "TEXT")?;
     add_column_if_missing(conn, "workloads", "digest_changed_at", "TEXT")?;
+    add_column_if_missing(conn, "workloads", "digest_policy", "TEXT")?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS auto_upgrades (
                    id           INTEGER PRIMARY KEY,
@@ -187,7 +188,7 @@ fn workload_from_row(row: &rusqlite::Row<'_>) -> Result<Workload> {
         registry_digest: read_optional_text(row, "registry_digest"),
         digest_status: read_digest_status(row),
         digest_changed_at: read_optional_text(row, "digest_changed_at"),
-        digest_policy: None,
+        digest_policy: read_optional_text(row, "digest_policy"),
     })
 }
 
@@ -282,8 +283,8 @@ pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
 fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
     //get scan_id
     conn.execute(
-         "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade, running_digest, registry_digest, digest_status, digest_changed_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+         "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade, running_digest, registry_digest, digest_status, digest_changed_at, digest_policy)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
          [
              &workload.name,
              &workload.image,
@@ -305,6 +306,7 @@ fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) ->
              workload.registry_digest.as_deref().unwrap_or_default(),
              &workload.digest_status.to_string(),
              workload.digest_changed_at.as_deref().unwrap_or_default(),
+             workload.digest_policy.as_deref().unwrap_or_default(),
          ],
      ).map_err(|e| {
          log::error!("Failed to insert workload into database: {}", e);
@@ -371,9 +373,99 @@ fn auto_upgrade_already_applied_with(
     )
 }
 
+/// The image of the newest successful digest upgrade of this workload whose
+/// image starts with `prefix` (`<repository>:<tag>@`).
+pub fn last_applied_image(name: &str, namespace: &str, prefix: &str) -> Result<Option<String>> {
+    let conn = Connection::open("data.db")?;
+    last_applied_image_with(&conn, name, namespace, prefix)
+}
+
+fn last_applied_image_with(
+    conn: &Connection,
+    name: &str,
+    namespace: &str,
+    prefix: &str,
+) -> Result<Option<String>> {
+    // `substr` rather than `LIKE`: `_` is common in repository names.
+    conn.query_row(
+        "SELECT to_version FROM auto_upgrades
+                   WHERE name = ?1 AND namespace = ?2 AND status = ?3
+                     AND substr(to_version, 1, length(?4)) = ?4
+                   ORDER BY id DESC LIMIT 1",
+        [name, namespace, AUTO_UPGRADE_SUCCESS, prefix],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_policy_round_trips_through_insert() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let mut w = workload();
+        w.digest_policy = Some("upgrade".to_string());
+        insert_workload_with(&conn, &w, 1).unwrap();
+        let stored = return_workload_with(&conn, &w.name, &w.namespace).unwrap();
+        assert_eq!(stored.digest_policy.as_deref(), Some("upgrade"));
+
+        w.name = "plain".to_string();
+        w.digest_policy = None;
+        insert_workload_with(&conn, &w, 1).unwrap();
+        let stored = return_workload_with(&conn, &w.name, &w.namespace).unwrap();
+        assert_eq!(stored.digest_policy, None);
+    }
+
+    fn last_applied(conn: &Connection, prefix: &str) -> Option<String> {
+        last_applied_image_with(conn, "app", "default", prefix).unwrap()
+    }
+
+    #[test]
+    fn last_applied_image_returns_newest_success() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        assert_eq!(last_applied(&conn, "example/app:latest@"), None);
+        // A, B, then back to A: the newest one counts, not every past one.
+        for image in ["example/app:latest@A", "example/app:latest@B", "example/app:latest@A"] {
+            record_auto_upgrade_with(&conn, &workload(), image, AUTO_UPGRADE_SUCCESS, None).unwrap();
+            assert_eq!(last_applied(&conn, "example/app:latest@").as_deref(), Some(image));
+        }
+        assert_eq!(
+            last_applied_image_with(&conn, "app", "other", "example/app:latest@").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn last_applied_image_ignores_failures_versions_and_other_tags() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let w = workload();
+        for (to, status) in [
+            ("example/app:latest@A", AUTO_UPGRADE_SUCCESS),
+            ("example/app:latest@B", AUTO_UPGRADE_FAILED),
+            ("1.3.0", AUTO_UPGRADE_SUCCESS),
+            ("example/app:dev@C", AUTO_UPGRADE_SUCCESS),
+        ] {
+            record_auto_upgrade_with(&conn, &w, to, status, None).unwrap();
+        }
+        assert_eq!(
+            last_applied(&conn, "example/app:latest@").as_deref(),
+            Some("example/app:latest@A")
+        );
+    }
+
+    #[test]
+    fn last_applied_image_treats_underscore_literally() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let other = "example/my-app:latest@A";
+        record_auto_upgrade_with(&conn, &workload(), other, AUTO_UPGRADE_SUCCESS, None).unwrap();
+        assert_eq!(last_applied(&conn, "example/my_app:latest@"), None);
+    }
 
     fn workload() -> Workload {
         Workload {
@@ -533,7 +625,7 @@ mod tests {
         assert_eq!(stored.registry_digest, workload.registry_digest);
         assert_eq!(stored.digest_status, DigestStatus::Changed);
         assert_eq!(stored.digest_changed_at, workload.digest_changed_at);
-        assert_eq!(stored.digest_policy, None);
+        assert_eq!(stored.digest_policy.as_deref(), Some("all"));
 
         let all = return_all_workloads_with(&conn).unwrap();
         assert_eq!(all.len(), 1);
@@ -541,7 +633,7 @@ mod tests {
         assert_eq!(all[0].registry_digest, workload.registry_digest);
         assert_eq!(all[0].digest_status, DigestStatus::Changed);
         assert_eq!(all[0].digest_changed_at, workload.digest_changed_at);
-        assert_eq!(all[0].digest_policy, None);
+        assert_eq!(all[0].digest_policy.as_deref(), Some("all"));
     }
 
     #[test]

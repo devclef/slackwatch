@@ -1,15 +1,16 @@
 use crate::config::{GitopsConfig, Settings};
-use crate::models::Workload;
+use crate::models::{is_sha256_digest, short_digest, Workload};
 use git2::{
     Commit, Cred, ErrorCode, IndexAddOption, PushOptions, RemoteCallbacks, Repository, Signature,
 };
 use serde_yaml_ng::value::TaggedValue;
 use serde_yaml_ng::Value as YamlValue;
+use oci_distribution::Reference;
 use walkdir::WalkDir;
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
 use crate::notifications::ntfy::notify_commit;
 
@@ -121,33 +122,170 @@ fn extract_base_image(image: &str) -> &str {
     }
 }
 
-fn edit_files(local_path: &Path, workload: &Workload) {
-    let name = &workload.name;
-    let search_path = if let Some(git_directory) = &workload.git_directory {
-        if git_directory.is_empty() {
-            log::info!("No git directory specified for workload: {}", name);
-            local_path.join(name)
-        } else {
-            log::info!("git directory: {:?}", git_directory);
-            log::info!("Full Path: {:?}/{:?}", local_path, git_directory);
-            local_path.join(git_directory)
+/// `<repository>:<tag>@<digest>` for the tag `image` follows. `None` when
+/// `image` has no tag to follow or `digest` is not a sha256 digest.
+pub(crate) fn pinned_image(image: &str, digest: &str) -> Option<String> {
+    if !is_sha256_digest(digest) {
+        return None;
+    }
+    let reference = Reference::try_from(image).ok()?;
+    let tag = reference.tag()?;
+    Some(format!("{}:{}@{}", extract_base_image(image), tag, digest))
+}
+
+/// The directory of the workload's manifests in the clone: the
+/// `slackwatch.directory` value, or the workload name when it is absent or
+/// empty.
+fn manifest_dir(local_path: &Path, workload: &Workload) -> PathBuf {
+    match workload.git_directory.as_deref() {
+        Some(directory) if !directory.is_empty() => {
+            log::info!("git directory: {:?}", directory);
+            local_path.join(directory)
         }
-    } else {
-        log::info!("No git directory specified for workload: {}", name);
-        local_path.join(name)
-    };
-    let image = workload.image.clone();
-    let base_image = extract_base_image(&image);
+        _ => {
+            log::info!("No git directory specified for workload: {}", workload.name);
+            local_path.join(&workload.name)
+        }
+    }
+}
+
+/// Which containers to change in the manifests, and to what.
+struct ImageEdit<'a> {
+    base_image: &'a str,
+    /// Only containers following this tag; `None` for every tag.
+    only_tag: Option<&'a str>,
+    new_image: &'a str,
+}
+
+impl ImageEdit<'_> {
+    fn matches(&self, container_image: &str) -> bool {
+        extract_base_image(container_image) == self.base_image
+            && self.only_tag.is_none_or(|tag| {
+                Reference::try_from(container_image).is_ok_and(|r| r.tag() == Some(tag))
+            })
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EditCount {
+    /// Containers the edit applies to.
+    matched: usize,
+    /// Those whose image string was different before.
+    changed: usize,
+}
+
+fn edit_files(local_path: &Path, workload: &Workload) {
+    let base_image = extract_base_image(&workload.image);
     let new_image = format!("{}:{}", base_image, workload.latest_version);
     log::info!("Base image: {base_image}");
     log::info!("New image: {new_image}");
-    for entry in WalkDir::new(search_path).into_iter().filter_map(|e| e.ok()) {
+    edit_images(
+        &manifest_dir(local_path, workload),
+        &ImageEdit {
+            base_image,
+            only_tag: None,
+            new_image: &new_image,
+        },
+    );
+}
+
+/// The value of `line` if it is `key: value`, without quotes or a trailing
+/// comment. `None` for another key and for an empty value.
+fn yaml_scalar<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let value = line.trim_start().strip_prefix(key)?.strip_prefix(':')?;
+    if !value.starts_with([' ', '\t']) {
+        return None;
+    }
+    let value = value.trim();
+    let value = match value.chars().next()? {
+        quote @ ('"' | '\'') => value[1..].split(quote).next()?,
+        '#' => return None,
+        _ => value.split(" #").next()?.trim_end(),
+    };
+    (!value.is_empty()).then_some(value)
+}
+
+/// Apply `edit` to the `repository:` / `tag:` pairs of a Helm values file,
+/// which charts join into `<repository>:<tag>`. Works on the text, so that
+/// comments and formatting survive. Returns the new text and the count.
+fn edit_helm_values(contents: &str, edit: &ImageEdit) -> (String, EditCount) {
+    let mut count = EditCount::default();
+    let mut lines: Vec<String> = contents.split_inclusive('\n').map(str::to_string).collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let is_content = |line: &str| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with('#')
+    };
+
+    for i in 0..lines.len() {
+        if yaml_scalar(&lines[i], "repository") != Some(edit.base_image) {
+            continue;
+        }
+        let depth = indent(&lines[i]);
+        // Siblings end at the first less indented line in either direction.
+        let in_block = |j: &usize| !is_content(&lines[*j]) || indent(&lines[*j]) >= depth;
+        let is_tag = |j: &usize| {
+            indent(&lines[*j]) == depth && yaml_scalar(&lines[*j], "tag").is_some()
+        };
+        let Some(j) = (i + 1..lines.len())
+            .take_while(in_block)
+            .find(is_tag)
+            .or_else(|| (0..i).rev().take_while(in_block).find(is_tag))
+        else {
+            continue;
+        };
+        let tag = yaml_scalar(&lines[j], "tag").unwrap_or_default().to_string();
+        let image = format!("{}:{}", edit.base_image, tag);
+        if !edit.matches(&image) {
+            continue;
+        }
+        count.matched += 1;
+        if image == edit.new_image {
+            continue;
+        }
+        let Some(new_tag) = edit
+            .new_image
+            .strip_prefix(edit.base_image)
+            .and_then(|rest| rest.strip_prefix(':'))
+        else {
+            continue;
+        };
+        let (key, value) = lines[j].split_at(depth + "tag:".len());
+        let value = if value.contains(&format!("\"{tag}\"")) || value.contains(&format!("'{tag}'")) {
+            value.replacen(&tag, new_tag, 1)
+        } else {
+            value.replacen(&tag, &format!("\"{new_tag}\""), 1)
+        };
+        lines[j] = format!("{key}{value}");
+        count.changed += 1;
+    }
+    (lines.concat(), count)
+}
+
+/// Apply `edit` to every Deployment and StatefulSet below `dir`, and for a
+/// digest pin (`only_tag`) to Helm values too. Only files with a changed
+/// image are written, since writing a manifest re-serialises it.
+fn edit_images(dir: &Path, edit: &ImageEdit) -> EditCount {
+    let mut count = EditCount::default();
+    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
         log::info!("Entry: {:?}", entry.path());
         if entry.path().extension().unwrap_or_default() == "yaml" {
             log::info!("YAML file found: {:?}", entry.path());
             let mut file = File::open(entry.path()).unwrap();
             let mut contents = String::new();
             file.read_to_string(&mut contents).unwrap();
+            if edit.only_tag.is_some() {
+                let (updated, values) = edit_helm_values(&contents, edit);
+                if values.changed > 0 {
+                    log::info!("Updating Helm values in file: {:?}", entry.path());
+                    std::fs::write(entry.path(), updated).unwrap();
+                }
+                count.matched += values.matched;
+                count.changed += values.changed;
+                if values.matched > 0 {
+                    continue;
+                }
+            }
             let mut image_updated = false;
             let statefulset_result: Result<StatefulSet, _> = parse_k8s_yaml(&contents);
             if let Ok(mut statefulset) = statefulset_result {
@@ -155,10 +293,14 @@ fn edit_files(local_path: &Path, workload: &Workload) {
                     if let Some(template_spec) = spec.template.spec.as_mut() {
                         for container in &mut template_spec.containers {
                             if let Some(container_image) = container.image.as_deref() {
-                                if extract_base_image(container_image) == base_image {
+                                if edit.matches(container_image) {
                                     log::info!("Found target image in file: {:?}", entry.path());
-                                    container.image = Some(new_image.clone());
-                                    image_updated = true;
+                                    count.matched += 1;
+                                    if container_image != edit.new_image {
+                                        container.image = Some(edit.new_image.to_string());
+                                        count.changed += 1;
+                                        image_updated = true;
+                                    }
                                 }
                             }
                         }
@@ -184,10 +326,14 @@ fn edit_files(local_path: &Path, workload: &Workload) {
                         if let Some(template_spec) = spec.template.spec.as_mut() {
                             for container in &mut template_spec.containers {
                                 if let Some(container_image) = container.image.as_deref() {
-                                    if extract_base_image(container_image) == base_image {
+                                    if edit.matches(container_image) {
                                         log::info!("Found target image in file: {:?}", entry.path());
-                                        container.image = Some(new_image.clone());
-                                        image_updated = true;
+                                        count.matched += 1;
+                                        if container_image != edit.new_image {
+                                            container.image = Some(edit.new_image.to_string());
+                                            count.changed += 1;
+                                            image_updated = true;
+                                        }
                                     }
                                 }
                             }
@@ -210,6 +356,7 @@ fn edit_files(local_path: &Path, workload: &Workload) {
             }
         }
     }
+    count
 }
 
 fn stage_changes(repo: &Repository) -> Result<(), git2::Error> {
@@ -290,7 +437,6 @@ async fn run_git_operations_internal(
         let name = gitops_config.name;
         let access_token_env_name = gitops_config.access_token_env_name;
         let access_token = std::env::var(access_token_env_name).unwrap_or_default();
-        log::info!("Access token: {}", access_token);
         let local_path = Path::new("/tmp/repos/").join(name);
         log::info!("Running git operations for repository: {}", repo_url);
         log::info!("Local path: {:?}", local_path);
@@ -305,6 +451,64 @@ async fn run_git_operations_internal(
     }
 
     Ok(())
+}
+
+/// Pin `workload`'s tag to `digest` in its GitOps repository. `Ok(true)` when
+/// a commit was pushed, `Ok(false)` when the manifests already had the pin.
+pub async fn run_digest_pin(
+    workload: &Workload,
+    digest: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let new_image = pinned_image(&workload.image, digest)
+        .ok_or_else(|| format!("cannot pin {} to {}", workload.image, digest))?;
+    let base_image = extract_base_image(&workload.image);
+    let reference = Reference::try_from(workload.image.as_str())?;
+    let tag = reference.tag().unwrap_or("latest");
+
+    let repo_name = workload.git_ops_repo.as_deref().unwrap_or_default();
+    let config = load_settings()?
+        .into_iter()
+        .find(|config| config.name == repo_name)
+        .ok_or_else(|| format!("no [[gitops]] configuration named '{}'", repo_name))?;
+    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
+
+    let local_path = Path::new("/tmp/repos/").join(&config.name);
+    delete_local_repo()?;
+    let repo = clone_or_open_repo(&config.repository_url, &local_path, &access_token)?;
+
+    let dir = manifest_dir(&local_path, workload);
+    let count = edit_images(
+        &dir,
+        &ImageEdit {
+            base_image,
+            only_tag: Some(tag),
+            new_image: &new_image,
+        },
+    );
+    if count.matched == 0 {
+        let shown = dir.strip_prefix(&local_path).unwrap_or(&dir).display();
+        return Err(format!(
+            "no Deployment, StatefulSet or Helm values in {} use {}:{}",
+            shown, base_image, tag
+        )
+        .into());
+    }
+    if count.changed == 0 {
+        log::info!("{} is already set in {}", new_image, config.name);
+        return Ok(false);
+    }
+
+    stage_changes(&repo)?;
+    commit_changes(&repo, &config.commit_message, &config.commit_name, &config.commit_email)?;
+    push_changes(&repo, &access_token)?;
+
+    // The commit is pushed: a failed notification must not undo that.
+    let mut notified = workload.clone();
+    notified.latest_version = format!("{} ({})", tag, short_digest(digest));
+    if let Err(e) = notify_commit(&notified).await {
+        log::error!("Error sending commit notification for {}: {}", workload.name, e);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -412,5 +616,194 @@ spec:
         assert!(!server_content.contains("codewithcj/sparkyfitness:v1.9.0"));
         assert!(garmin_content.contains("codewithcj/sparkyfitness_garmin:v1.8.0"));
         assert!(!garmin_content.contains("codewithcj/sparkyfitness:v1.9.0"));
+    }
+
+    fn sha(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
+    fn manifest(kind: &str, image: &str) -> String {
+        format!(
+            "# a comment\napiVersion: apps/v1\nkind: {kind}\nmetadata:\n  name: app\nspec:\n  \
+             template:\n    spec:\n      containers:\n        - name: app\n          image: {image}\n"
+        )
+    }
+
+    fn pin(dir: &Path, base_image: &str, tag: &str, new_image: &str) -> EditCount {
+        edit_images(
+            dir,
+            &ImageEdit {
+                base_image,
+                only_tag: Some(tag),
+                new_image,
+            },
+        )
+    }
+
+    #[test]
+    fn pinned_image_keeps_repository_and_tag() {
+        let (old, new) = (sha('a'), sha('b'));
+        for (image, expected) in [
+            ("ghcr.io/org/app:dev".to_string(), "ghcr.io/org/app:dev"),
+            (format!("ghcr.io/org/app:dev@{old}"), "ghcr.io/org/app:dev"),
+            (
+                "registry.local:5000/app:latest".to_string(),
+                "registry.local:5000/app:latest",
+            ),
+            ("nginx".to_string(), "nginx:latest"),
+        ] {
+            assert_eq!(pinned_image(&image, &new), Some(format!("{expected}@{new}")), "{image}");
+        }
+        assert_eq!(pinned_image(&format!("ghcr.io/org/app@{old}"), &new), None);
+        assert_eq!(pinned_image("ghcr.io/org/app:dev", "sha256:abc"), None);
+    }
+
+    #[test]
+    fn pin_edits_only_containers_on_the_same_tag() {
+        let temp = tempfile::tempdir().unwrap();
+        let new_image = format!("org/app:latest@{}", sha('b'));
+        let digest_only = format!("org/app@{}", sha('a'));
+        let others = [
+            ("dev.yaml", "org/app:dev"),
+            ("version.yaml", "org/app:1.2.3"),
+            ("digest.yaml", digest_only.as_str()),
+            ("other.yaml", "org/app-two:latest"),
+        ];
+        for (file, image) in others {
+            fs::write(temp.path().join(file), manifest("Deployment", image)).unwrap();
+        }
+        for (file, kind) in [("deploy.yaml", "Deployment"), ("sts.yaml", "StatefulSet")] {
+            fs::write(temp.path().join(file), manifest(kind, "org/app:latest")).unwrap();
+        }
+
+        let count = pin(temp.path(), "org/app", "latest", &new_image);
+
+        assert_eq!(count, EditCount { matched: 2, changed: 2 });
+        for (file, kind) in [("deploy.yaml", "Deployment"), ("sts.yaml", "StatefulSet")] {
+            let content = fs::read_to_string(temp.path().join(file)).unwrap();
+            assert!(content.contains(&new_image), "{content}");
+            assert!(content.contains(&format!("kind: {kind}")), "{content}");
+        }
+        for (file, image) in others {
+            assert_eq!(
+                fs::read_to_string(temp.path().join(file)).unwrap(),
+                manifest("Deployment", image)
+            );
+        }
+    }
+
+    #[test]
+    fn pin_replaces_an_older_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app.yaml");
+        let old = format!("org/app:latest@{}", sha('a'));
+        let new = format!("org/app:latest@{}", sha('b'));
+        fs::write(&path, manifest("Deployment", &old)).unwrap();
+
+        let count = pin(temp.path(), "org/app", "latest", &new);
+
+        assert_eq!(count, EditCount { matched: 1, changed: 1 });
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains(&new));
+        assert!(!content.contains(&sha('a')));
+    }
+
+    #[test]
+    fn pin_matches_untagged_image_as_latest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app.yaml");
+        let new = pinned_image("nginx", &sha('b')).unwrap();
+        fs::write(&path, manifest("Deployment", "nginx")).unwrap();
+
+        assert_eq!(pin(temp.path(), "nginx", "latest", &new).changed, 1);
+        assert!(fs::read_to_string(&path).unwrap().contains(&new));
+    }
+
+    #[test]
+    fn pin_leaves_file_untouched_when_already_pinned() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app.yaml");
+        let new = format!("org/app:latest@{}", sha('b'));
+        fs::write(&path, manifest("Deployment", &new)).unwrap();
+
+        let count = pin(temp.path(), "org/app", "latest", &new);
+
+        assert_eq!(count, EditCount { matched: 1, changed: 0 });
+        assert_eq!(fs::read_to_string(&path).unwrap(), manifest("Deployment", &new));
+    }
+
+    #[test]
+    fn pin_edits_helm_values_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("values.yaml");
+        let values = |tag: &str, bare: &str| {
+            format!(
+                "# keep me\nimage:\n  repository: org/app\n  # why this tag\n  tag: {tag} # note\n  \
+                 pullPolicy: Always\n\npostgres:\n  tag: latest\n  repository: postgres\n\n\
+                 worker:\n  image:\n    tag: {bare}\n    repository: 'org/app'\n\
+                 other:\n  image:\n    repository: org/app\n    tag: \"1.2.3\"\n\
+                 no_tag:\n  repository: org/app\ntag: latest\n"
+            )
+        };
+        fs::write(&path, values("\"latest\"", "latest")).unwrap();
+        for c in ['b', 'c'] {
+            let new = format!("org/app:latest@{}", sha(c));
+            let quoted = format!("\"latest@{}\"", sha(c));
+
+            let count = pin(temp.path(), "org/app", "latest", &new);
+            assert_eq!(count, EditCount { matched: 2, changed: 2 });
+            let content = fs::read_to_string(&path).unwrap();
+            assert_eq!(content, values(&quoted, &quoted));
+            let parsed: YamlValue = serde_yaml_ng::from_str(&content).unwrap();
+            assert_eq!(parsed["image"]["tag"].as_str().unwrap(), &new["org/app:".len()..]);
+
+            let count = pin(temp.path(), "org/app", "latest", &new);
+            assert_eq!(count, EditCount { matched: 2, changed: 0 });
+        }
+    }
+
+    #[test]
+    fn version_edit_leaves_helm_values_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("values.yaml");
+        let values = "image:\n  repository: org/app\n  tag: 1.2.3\n";
+        fs::write(&path, values).unwrap();
+        let edit = ImageEdit { base_image: "org/app", only_tag: None, new_image: "org/app:1.3.0" };
+        assert_eq!(edit_images(temp.path(), &edit), EditCount::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), values);
+    }
+
+    #[test]
+    fn pin_reports_no_match() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.yaml"), manifest("Deployment", "org/app:dev")).unwrap();
+        let new = format!("org/app:latest@{}", sha('b'));
+        assert_eq!(pin(temp.path(), "org/app", "latest", &new), EditCount::default());
+        // A missing directory is no match either.
+        let missing = temp.path().join("missing");
+        assert_eq!(pin(&missing, "org/app", "latest", &new), EditCount::default());
+    }
+
+    #[test]
+    fn version_edit_still_matches_every_tag_and_drops_the_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let pinned = format!("org/app:1.2.3@{}", sha('a'));
+        fs::write(temp.path().join("a.yaml"), manifest("Deployment", &pinned)).unwrap();
+        fs::write(temp.path().join("b.yaml"), manifest("Deployment", "org/app:dev")).unwrap();
+
+        let count = edit_images(
+            temp.path(),
+            &ImageEdit {
+                base_image: "org/app",
+                only_tag: None,
+                new_image: "org/app:1.3.0",
+            },
+        );
+
+        assert_eq!(count, EditCount { matched: 2, changed: 2 });
+        for file in ["a.yaml", "b.yaml"] {
+            let content = fs::read_to_string(temp.path().join(file)).unwrap();
+            assert!(content.contains("image: org/app:1.3.0\n"), "{content}");
+        }
     }
 }
