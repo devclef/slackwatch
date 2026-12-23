@@ -91,7 +91,7 @@
     - The six tests listed for `src/services/workloads.rs` are added.
   - _Requirements: R1.4, R5.1, R5.5, R6.1, R6.2, R6.3_
 
-- [ ] 5. Run the poller beside the scheduler
+- [x] 5. Run the poller beside the scheduler
   - Agent: `backend-dev` · Depends on: 3, 4
   - Scope: `src/services/poll_override.rs`, `src/main.rs`
   - Design: "R4–R5 Polling logic" > "The loop (task 5)"
