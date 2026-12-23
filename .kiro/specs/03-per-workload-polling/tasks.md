@@ -132,7 +132,7 @@
     - The six tests listed for `api.test.ts` and the six for `pollInterval.test.ts` are added.
   - _Requirements: R1.1, R4.2, R8.1, R8.2, R8.3, R9.1, R9.4_
 
-- [ ] 8. Set, change and remove an override from the workload card
+- [x] 8. Set, change and remove an override from the workload card
   - Agent: `frontend-dev` · Depends on: 7
   - Scope: `frontend/src/components/PollOverrideControl.tsx` (new), `frontend/src/components/WorkloadCard.tsx`, `frontend/src/components/Home.tsx`, `frontend/public/style.css`, `frontend/src/__tests__/PollOverrideControl.test.tsx` (new), `frontend/src/__tests__/WorkloadCard.test.tsx`, `frontend/src/__tests__/Home.test.tsx`
   - Design: "R9 Frontend" > "The control", "Card", "Home", "Styles"; "Tests" (rows `PollOverrideControl.test.tsx`, `WorkloadCard.test.tsx`, `Home.test.tsx`)
