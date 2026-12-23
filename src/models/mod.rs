@@ -101,6 +101,25 @@ pub struct Workload {
     pub digest_policy: Option<String>,
 }
 
+/// A per-workload polling interval set from the UI. One row of `poll_overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PollOverride {
+    pub name: String,
+    pub namespace: String,
+    /// Whole minutes between the end of one override poll and the start of the next.
+    pub interval_minutes: u32,
+    /// RFC 3339 time at which the override is removed by itself; `None` for no expiry.
+    pub expires_at: Option<String>,
+    /// RFC 3339, set once when the override is first created.
+    pub created_at: String,
+    /// RFC 3339, set on every create or change.
+    pub updated_at: String,
+    /// RFC 3339 time the last override poll finished; `None` until the first one.
+    pub last_polled_at: Option<String>,
+    /// Why the last override poll failed; `None` after a success.
+    pub last_error: Option<String>,
+}
+
 #[derive(
     strum_macros::Display, strum_macros::EnumString, Debug, Serialize, Deserialize, Clone, PartialEq,
 )]
@@ -169,6 +188,31 @@ mod tests {
         assert_eq!(workload.digest_status, DigestStatus::Unknown);
         assert_eq!(workload.digest_changed_at, None);
         assert_eq!(workload.digest_policy, None);
+    }
+
+    #[test]
+    fn poll_override_serialises_to_design_json() {
+        let value = PollOverride {
+            name: "app".to_string(),
+            namespace: "dev".to_string(),
+            interval_minutes: 5,
+            expires_at: Some("2026-01-01T22:00:00+00:00".to_string()),
+            created_at: "2026-01-01T10:00:00+00:00".to_string(),
+            updated_at: "2026-01-01T10:00:00+00:00".to_string(),
+            last_polled_at: Some("2026-01-01T10:00:12+00:00".to_string()),
+            last_error: None,
+        };
+        let expected = serde_json::json!({
+            "name": "app",
+            "namespace": "dev",
+            "interval_minutes": 5,
+            "expires_at": "2026-01-01T22:00:00+00:00",
+            "created_at": "2026-01-01T10:00:00+00:00",
+            "updated_at": "2026-01-01T10:00:00+00:00",
+            "last_polled_at": "2026-01-01T10:00:12+00:00",
+            "last_error": null
+        });
+        assert_eq!(serde_json::to_value(&value).unwrap(), expected);
     }
 
     #[test]

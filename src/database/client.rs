@@ -71,7 +71,7 @@ pub fn create_table_if_not_exist() -> Result<()> {
     create_tables(&conn)
 }
 
-fn create_tables(conn: &Connection) -> Result<()> {
+pub(crate) fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS workloads (
                    id              INTEGER PRIMARY KEY,
@@ -124,6 +124,20 @@ fn create_tables(conn: &Connection) -> Result<()> {
                    previous_digest TEXT,
                    running_digest  TEXT,
                    observed_at     TEXT NOT NULL
+                   )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS poll_overrides (
+                   name             TEXT NOT NULL,
+                   namespace        TEXT NOT NULL,
+                   interval_minutes INTEGER NOT NULL,
+                   expires_at       TEXT,
+                   created_at       TEXT NOT NULL,
+                   updated_at       TEXT NOT NULL,
+                   last_polled_at   TEXT,
+                   last_error       TEXT,
+                   PRIMARY KEY (name, namespace)
                    )",
         [],
     )?;
@@ -344,7 +358,7 @@ pub fn insert_workload(workload: &Workload, scan_id: i32) -> Result<()> {
     insert_workload_with(&conn, workload, scan_id)
 }
 
-fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
+pub(crate) fn insert_workload_with(conn: &Connection, workload: &Workload, scan_id: i32) -> Result<()> {
     //get scan_id
     conn.execute(
          "INSERT INTO workloads (name, image, namespace, git_ops_repo, include_pattern, exclude_pattern, update_available, current_version, latest_version, last_scanned, scan_id, scan_type, git_directory, scan_exhausted, regex_error, auto_upgrade, running_digest, registry_digest, digest_status, digest_changed_at, digest_policy)
@@ -518,6 +532,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM workloads", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn poll_overrides_table_is_created_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        create_tables(&conn).unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA table_info(poll_overrides)").unwrap();
+        // (name, type, notnull, pk position)
+        let columns: Vec<(String, String, bool, i64)> = stmt
+            .query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(5)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let expected = [
+            ("name", "TEXT", true, 1),
+            ("namespace", "TEXT", true, 2),
+            ("interval_minutes", "INTEGER", true, 0),
+            ("expires_at", "TEXT", false, 0),
+            ("created_at", "TEXT", true, 0),
+            ("updated_at", "TEXT", true, 0),
+            ("last_polled_at", "TEXT", false, 0),
+            ("last_error", "TEXT", false, 0),
+        ]
+        .map(|(n, t, nn, pk)| (n.to_string(), t.to_string(), nn, pk));
+        assert_eq!(columns, expected);
     }
 
     #[test]
