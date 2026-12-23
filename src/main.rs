@@ -35,6 +35,9 @@ async fn main() {
     // Start the scheduler in a separate task
     tokio::task::spawn(services::scheduler::run_scheduler(settings.clone()));
 
+    // Start the per-workload polling overrides in a separate task
+    tokio::task::spawn(services::poll_override::run_poll_overrides());
+
     // Start the API server
     log::info!("Starting API server");
     api::start_api_server().await;
