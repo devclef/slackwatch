@@ -291,34 +291,12 @@ pub fn return_all_workloads() -> Result<Vec<Workload>> {
 }
 
 fn return_all_workloads_with(conn: &Connection) -> Result<Vec<Workload>> {
-    // only get latest unique name and namespace combinations
-    //let mut stmt = conn.prepare("SELECT * FROM workloads WHERE scan_id IN (SELECT MAX(scan_id) FROM workloads GROUP BY scan_type)")?;
-    let mut stmt = conn.prepare("WITH MaxScanID AS (
-    SELECT
-        scan_type,
-        MAX(scan_id) AS max_scan_id
-    FROM workloads
-    GROUP BY scan_type
-),
-FilteredByScanID AS (
-    SELECT
-        w.*
-    FROM workloads w
-    JOIN MaxScanID ms ON w.scan_type = ms.scan_type AND w.scan_id = ms.max_scan_id
-),
-MaxLastScanned AS (
-    SELECT
-        name,
-        namespace,
-        MAX(last_scanned) AS max_last_scanned
-    FROM FilteredByScanID
-    GROUP BY name, namespace
-)
-SELECT
-    f.*
-FROM FilteredByScanID f
-JOIN MaxLastScanned mls ON f.name = mls.name AND f.namespace = mls.namespace AND f.last_scanned = mls.max_last_scanned
-")?;
+    // The newest row of each workload, keyed by name and namespace.
+    let mut stmt = conn.prepare(
+        "SELECT * FROM workloads
+         WHERE id IN (SELECT MAX(id) FROM workloads GROUP BY name, namespace)
+         ORDER BY namespace, name",
+    )?;
     let workloads = stmt.query_map([], workload_from_row)?;
     let mut result = Vec::new();
     for workload in workloads {
@@ -1058,6 +1036,62 @@ mod tests {
         assert_eq!(all[0].digest_status, DigestStatus::Changed);
         assert_eq!(all[0].digest_changed_at, workload.digest_changed_at);
         assert_eq!(all[0].digest_policy.as_deref(), Some("all"));
+    }
+
+    fn named(name: &str, namespace: &str, latest_version: &str) -> Workload {
+        let mut w = workload();
+        w.name = name.to_string();
+        w.namespace = namespace.to_string();
+        w.latest_version = latest_version.to_string();
+        w
+    }
+
+    fn listed(conn: &Connection) -> Vec<(String, String, String)> {
+        return_all_workloads_with(conn)
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.namespace, w.name, w.latest_version))
+            .collect()
+    }
+
+    #[test]
+    fn workload_list_keeps_same_name_in_other_namespace() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        // Full scan stores both, then a single scan stores ns-a/app again.
+        insert_workload_with(&conn, &named("app", "ns-a", "2.0.0"), 1).unwrap();
+        insert_workload_with(&conn, &named("app", "ns-b", "2.0.0"), 1).unwrap();
+        insert_workload_with(&conn, &named("app", "ns-a", "3.0.0"), 2).unwrap();
+
+        let expected = [("ns-a", "app", "3.0.0"), ("ns-b", "app", "2.0.0")]
+            .map(|(ns, n, v)| (ns.to_string(), n.to_string(), v.to_string()));
+        assert_eq!(listed(&conn), expected);
+    }
+
+    #[test]
+    fn workload_list_returns_newest_row_per_workload_in_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        for (scan_id, name, namespace, version) in [
+            (1, "web", "prod", "1.0.0"),
+            (1, "api", "prod", "1.0.0"),
+            (1, "web", "dev", "1.0.0"),
+            (2, "web", "prod", "1.1.0"),
+            (3, "db", "dev", "1.0.0"),
+            (4, "web", "prod", "1.2.0"),
+            (5, "web", "dev", "1.1.0"),
+        ] {
+            insert_workload_with(&conn, &named(name, namespace, version), scan_id).unwrap();
+        }
+
+        let expected = [
+            ("dev", "db", "1.0.0"),
+            ("dev", "web", "1.1.0"),
+            ("prod", "api", "1.0.0"),
+            ("prod", "web", "1.2.0"),
+        ]
+        .map(|(ns, n, v)| (ns.to_string(), n.to_string(), v.to_string()));
+        assert_eq!(listed(&conn), expected);
     }
 
     #[test]
