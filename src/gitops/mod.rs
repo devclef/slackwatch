@@ -508,24 +508,49 @@ pub async fn run_digest_pin(
     workload: &Workload,
     digest: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    let new_image = pinned_image(&workload.image, digest)
-        .ok_or_else(|| format!("cannot pin {} to {}", workload.image, digest))?;
-    let base_image = extract_base_image(&workload.image);
-    let reference = Reference::try_from(workload.image.as_str())?;
-    let tag = reference.tag().unwrap_or("latest");
-
     let repo_name = workload.git_ops_repo.as_deref().unwrap_or_default();
     let config = load_settings()?
         .into_iter()
         .find(|config| config.name == repo_name)
         .ok_or_else(|| format!("no [[gitops]] configuration named '{}'", repo_name))?;
-    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
 
     let local_path = Path::new("/tmp/repos/").join(&config.name);
     delete_local_repo()?;
-    let repo = clone_or_open_repo(&config.repository_url, &local_path, &access_token)?;
+    if !push_digest_pin(&config.repository_url, &local_path, &config, workload, digest)? {
+        return Ok(false);
+    }
 
-    let dir = manifest_dir(&local_path, workload);
+    // The commit is pushed: a failed notification must not undo that.
+    let reference = Reference::try_from(workload.image.as_str())?;
+    let tag = reference.tag().unwrap_or("latest");
+    let mut notified = workload.clone();
+    notified.latest_version = format!("{} ({})", tag, short_digest(digest));
+    if let Err(e) = notify_commit(&notified).await {
+        log::error!("Error sending commit notification for {}: {}", workload.name, e);
+    }
+    Ok(true)
+}
+
+/// Clone `repo_url` into `local_path`, pin `workload`'s tag to `digest`, and
+/// commit and push the change. `Ok(true)` when a commit was pushed,
+/// `Ok(false)` when the manifests already had the pin, and an error when no
+/// manifest uses the image on that tag.
+fn push_digest_pin(
+    repo_url: &str,
+    local_path: &Path,
+    config: &GitopsConfig,
+    workload: &Workload,
+    digest: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let new_image = pinned_image(&workload.image, digest)
+        .ok_or_else(|| format!("cannot pin {} to {}", workload.image, digest))?;
+    let base_image = extract_base_image(&workload.image);
+    let reference = Reference::try_from(workload.image.as_str())?;
+    let tag = reference.tag().unwrap_or("latest");
+    let access_token = std::env::var(&config.access_token_env_name).unwrap_or_default();
+    let repo = clone_or_open_repo(repo_url, local_path, &access_token)?;
+
+    let dir = manifest_dir(local_path, workload);
     let count = edit_images(
         &dir,
         &ImageEdit {
@@ -535,7 +560,7 @@ pub async fn run_digest_pin(
         },
     );
     if count.matched == 0 {
-        let shown = dir.strip_prefix(&local_path).unwrap_or(&dir).display();
+        let shown = dir.strip_prefix(local_path).unwrap_or(&dir).display();
         return Err(format!(
             "no Deployment, StatefulSet or Helm values in {} use {}:{}",
             shown, base_image, tag
@@ -560,13 +585,6 @@ pub async fn run_digest_pin(
         return Ok(false);
     }
     push_changes(&repo, &access_token)?;
-
-    // The commit is pushed: a failed notification must not undo that.
-    let mut notified = workload.clone();
-    notified.latest_version = format!("{} ({})", tag, short_digest(digest));
-    if let Err(e) = notify_commit(&notified).await {
-        log::error!("Error sending commit notification for {}: {}", workload.name, e);
-    }
     Ok(true)
 }
 
@@ -1034,5 +1052,32 @@ spec:
         let blob = remote.find_blob(entry.id()).unwrap();
         let content = std::str::from_utf8(blob.content()).unwrap();
         assert!(content.contains("image: org/app:1.1.0\n"), "{content}");
+    }
+
+    #[test]
+    fn digest_pin_makes_no_commit_when_already_pinned() {
+        let digest = sha('b');
+        let workload = upgrade_workload("org/app:latest", "latest");
+        let pinned = manifest("Deployment", &format!("org/app:latest@{digest}"));
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = bare_remote(remote_dir.path(), &pinned);
+        let before = remote_main(&remote);
+        let clone_dir = tempfile::tempdir().unwrap();
+        let local_path = clone_dir.path().join("clone");
+        let url = remote_dir.path().to_str().unwrap();
+
+        let result = push_digest_pin(url, &local_path, &test_config(), &workload, &digest)
+            .map_err(|e| e.to_string());
+
+        assert_eq!(result, Ok(false));
+        assert_eq!(remote_main(&remote), before);
+        let clone = Repository::open(&local_path).unwrap();
+        let clone_head = head_id(&clone);
+        assert_eq!(clone_head, before);
+        stage_changes(&clone).unwrap();
+        let commit = commit_if_changed(&clone, "upgrade", "Test", "test@example.invalid").unwrap();
+        assert!(commit.is_none());
+        assert_eq!(head_id(&clone), clone_head);
+        assert_eq!(remote_main(&remote), before);
     }
 }
