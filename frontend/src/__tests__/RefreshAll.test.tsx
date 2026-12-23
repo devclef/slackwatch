@@ -1,3 +1,8 @@
+// @vitest-environment jsdom
+// The pragma and the jest-dom import let this file also run from the
+// worktree root (`npx --prefix frontend vitest run frontend/src/...`),
+// where frontend/vite.config.ts is not loaded.
+import '@testing-library/jest-dom/vitest';
 import React from 'react';
 import { render, screen, act, cleanup } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
