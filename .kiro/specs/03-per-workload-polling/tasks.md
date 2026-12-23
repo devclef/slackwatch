@@ -35,7 +35,7 @@
 - Stay under `max_changed_lines` (1500) in `.github/agents.json`; one concern
   per task.
 
-- [ ] 1. Store polling overrides in SQLite
+- [x] 1. Store polling overrides in SQLite
   - Agent: `backend-dev` · Depends on: none
   - Scope: `src/models/mod.rs`, `src/database/client.rs`
   - Design: "Types"; "R1–R4 Storage"; "Tests" (row `src/database/client.rs` (task 1))
