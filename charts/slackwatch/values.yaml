@@ -29,11 +29,24 @@ ingress:
   hosts:
     - test.slackwatch.default # Placeholder domain
 
+# Storage for the database: workloads, digest history and auto-upgrade history.
+# When disabled, all of it is lost whenever the pod is replaced.
+persistence:
+  # Mounts a PersistentVolumeClaim at /app/data. Needs replicaCount 1 (or 0).
+  enabled: false
+  # Size of the claim the chart creates
+  size: 1Gi
+  # StorageClass of the claim. Empty uses the cluster's default class, "-" turns dynamic provisioning off.
+  storageClass: ""
+  # Name of a claim you made yourself. The chart then creates none, and size and storageClass are ignored.
+  existingClaim: ""
+
 config:
   system:
     #default schedule is every 2 hours
     schedule: "0 0 */2 * *"
-    data_dir: "/app/slackwatch/data"
+    #where the database is kept. persistence mounts its volume at /app/data, so keep the two the same
+    data_dir: "/app/data"
     #max tags/list pages fetched per image before a scan is marked exhausted (100 ~= 100k tags)
     registry_max_pages: 500
 
