@@ -31,3 +31,13 @@ export interface Settings {
     discord_webhook_url?: string;
   };
 }
+
+/** Progress of the latest full scan, from GET/POST /api/workloads/refresh-all. */
+export interface RefreshStatus {
+  running: boolean;
+  scanned: number;
+  total: number;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+}
