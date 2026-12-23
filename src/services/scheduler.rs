@@ -1,5 +1,6 @@
 use crate::config::Settings;
-use crate::services::workloads::fetch_and_update_all_watched;
+use crate::services::refresh::RefreshState;
+use crate::services::workloads::start_full_refresh;
 use config::ConfigError;
 use cron::Schedule;
 use std::str::FromStr;
@@ -62,8 +63,53 @@ pub async fn next_schedule_time(schedule_str: &str) -> String {
 }
 
 async fn refresh_all_workloads(max_pages: usize) {
-    log::info!("Refreshing all workloads");
-    fetch_and_update_all_watched(max_pages)
-        .await
-        .unwrap_or_else(|e| log::error!("Error refreshing workloads: {}", e));
+    scheduled_refresh(RefreshState::global(), |state| start_full_refresh(state, max_pages).0);
+}
+
+/// Starts a scheduled full scan through the shared runner. Returns `false`
+/// and skips when a scan is already in progress.
+fn scheduled_refresh<F>(state: &RefreshState, start: F) -> bool
+where
+    F: FnOnce(&RefreshState) -> bool,
+{
+    let started = start(state);
+    if started {
+        log::info!("Refreshing all workloads");
+    } else {
+        log::info!("Scan already in progress, skipping scheduled run");
+    }
+    started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::refresh::start_full_scan;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn scheduled_refresh_skips_when_scan_running() {
+        let state = RefreshState::new();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (started, _) = start_full_scan(&state, move || async move {
+            let _ = release_rx.await;
+            Ok(())
+        });
+        assert!(started);
+
+        let ran = scheduled_refresh(&state, |s| {
+            start_full_scan(s, || async { panic!("second scan must not run") }).0
+        });
+        assert!(!ran);
+        release_tx.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_starts_when_idle() {
+        let state = RefreshState::new();
+        let ran = scheduled_refresh(&state, |s| {
+            start_full_scan(s, || async { Ok(()) }).0
+        });
+        assert!(ran);
+    }
 }

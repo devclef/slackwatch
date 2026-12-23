@@ -5,7 +5,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use crate::models::Workload;
 use crate::config::{Settings, DEFAULT_REGISTRY_MAX_PAGES};
-use crate::services::workloads::{fetch_and_update_all_watched, update_single_workload};
+use crate::services::refresh::{RefreshState, RefreshStatus};
+use crate::services::workloads::{start_full_refresh, update_single_workload};
 use crate::gitops::run_git_operations;
 use crate::services::scheduler::next_schedule_time;
 use crate::database::client::{return_all_workloads, return_workload};
@@ -22,10 +23,7 @@ pub async fn start_api_server() {
     let api = warp::path("api");
 
     // GET /api/workloads - Get all workloads
-    let get_workloads = api
-        .and(warp::path("workloads"))
-        .and(warp::get())
-        .and_then(handle_get_workloads);
+    let get_workloads = workloads_list_path().and_then(handle_get_workloads);
 
     // POST /api/workloads/update - Update a workload
     let update_workload = api
@@ -43,12 +41,14 @@ pub async fn start_api_server() {
         .and(warp::body::json())
         .and_then(handle_upgrade_workload);
 
-    // POST /api/workloads/refresh-all - Refresh all workloads
-    let refresh_all = api
-        .and(warp::path("workloads"))
-        .and(warp::path("refresh-all"))
+    // POST /api/workloads/refresh-all - Start a full scan in the background
+    let refresh_all = refresh_all_path()
         .and(warp::post())
-        .and_then(handle_refresh_all);
+        .and(with_refresh_state(RefreshState::global()))
+        .map(handle_refresh_all);
+
+    // GET /api/workloads/refresh-all - Status of the latest full scan
+    let refresh_status = refresh_status_route(RefreshState::global());
 
     // GET /api/settings - Get settings
     let get_settings = api
@@ -83,6 +83,7 @@ pub async fn start_api_server() {
         .or(update_workload)
         .or(upgrade_workload)
         .or(refresh_all)
+        .or(refresh_status)
         .or(get_settings)
         .or(get_next_schedule)
         .or(ntfy_callback)
@@ -95,6 +96,44 @@ pub async fn start_api_server() {
     warp::serve(routes)
         .run(([0, 0, 0, 0], 8080))
         .await;
+}
+
+/// GET /api/workloads, and nothing below it.
+fn workloads_list_path() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("workloads"))
+        .and(warp::path::end())
+        .and(warp::get())
+}
+
+/// /api/workloads/refresh-all, any method.
+fn refresh_all_path() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::path("api")
+        .and(warp::path("workloads"))
+        .and(warp::path("refresh-all"))
+        .and(warp::path::end())
+}
+
+fn with_refresh_state(
+    state: &RefreshState,
+) -> impl Filter<Extract = (RefreshState,), Error = std::convert::Infallible> + Clone {
+    let state = state.clone();
+    warp::any().map(move || state.clone())
+}
+
+/// GET /api/workloads/refresh-all: the current full-scan status.
+fn refresh_status_route(
+    state: &RefreshState,
+) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
+    refresh_all_path()
+        .and(warp::get())
+        .and(with_refresh_state(state))
+        .map(|state: RefreshState| warp::reply::json(&state.status()))
+}
+
+/// Reply to POST /api/workloads/refresh-all: 202 with the scan status.
+fn refresh_started_reply(status: &RefreshStatus) -> impl Reply {
+    warp::reply::with_status(warp::reply::json(status), warp::http::StatusCode::ACCEPTED)
 }
 
 async fn handle_get_workloads() -> Result<impl Reply, Rejection> {
@@ -149,16 +188,16 @@ async fn handle_upgrade_workload(workload: Workload) -> Result<impl Reply, Rejec
     }
 }
 
-async fn handle_refresh_all() -> Result<impl Reply, Rejection> {
+/// Starts a full scan in a background task and answers at once, so a client
+/// disconnect does not cancel the scan. A second call while one runs returns
+/// the running scan's status.
+fn handle_refresh_all(state: RefreshState) -> impl Reply {
     let max_pages = load_registry_max_pages();
-    match fetch_and_update_all_watched(max_pages).await {
-        Ok(_) => Ok(warp::reply::json(&json!({ "status": "success" }))),
-        Err(e) => {
-            log::error!("Failed to refresh all workloads: {}", e);
-            let error = json!({ "error": format!("Failed to refresh all workloads: {}", e) });
-            Ok(warp::reply::json(&error))
-        }
+    let (started, status) = start_full_refresh(&state, max_pages);
+    if !started {
+        log::info!("Scan already in progress, not starting another");
     }
+    refresh_started_reply(&status)
 }
 
 async fn handle_get_settings() -> Result<impl Reply, Rejection> {
@@ -270,5 +309,92 @@ async fn handle_ntfy_callback(
                 warp::http::StatusCode::OK,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list_route() -> impl Filter<Extract = (&'static str,), Error = Rejection> + Clone {
+        workloads_list_path().map(|| "list")
+    }
+
+    #[tokio::test]
+    async fn get_workloads_routes_to_list() {
+        let reply = warp::test::request()
+            .method("GET")
+            .path("/api/workloads")
+            .reply(&list_route())
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body(), "list");
+    }
+
+    #[tokio::test]
+    async fn get_workloads_does_not_match_sub_paths() {
+        assert!(
+            !warp::test::request()
+                .method("GET")
+                .path("/api/workloads/refresh-all")
+                .matches(&workloads_list_path())
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn get_refresh_all_returns_status_not_list() {
+        let state = RefreshState::new();
+        state.set_total(4);
+        state.inc_scanned();
+        let routes = list_route()
+            .map(|r| Box::new(r) as Box<dyn Reply>)
+            .or(refresh_status_route(&state).map(|r| Box::new(r) as Box<dyn Reply>));
+        let reply = warp::test::request()
+            .method("GET")
+            .path("/api/workloads/refresh-all")
+            .reply(&routes)
+            .await;
+        assert_eq!(reply.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "running": false,
+                "scanned": 1,
+                "total": 4,
+                "started_at": null,
+                "finished_at": null,
+                "error": null
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_refresh_all_rejects_post() {
+        let state = RefreshState::new();
+        assert!(
+            !warp::test::request()
+                .method("POST")
+                .path("/api/workloads/refresh-all")
+                .matches(&refresh_status_route(&state))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_started_reply_is_202_with_status_json() {
+        let status = RefreshStatus {
+            running: true,
+            started_at: Some("2026-01-01T00:00:00+00:00".to_string()),
+            ..RefreshStatus::default()
+        };
+        let route = warp::any().map(move || refresh_started_reply(&status));
+        let reply = warp::test::request().method("POST").reply(&route).await;
+        assert_eq!(reply.status(), 202);
+        let body: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+        assert_eq!(body["running"], true);
+        assert_eq!(body["scanned"], 0);
+        assert_eq!(body["started_at"], "2026-01-01T00:00:00+00:00");
     }
 }
