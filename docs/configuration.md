@@ -24,6 +24,7 @@ data_dir = "/app/data"
 registry_max_pages = 500
 auto_upgrade_enabled = true
 digest_check_enabled = true
+poll_overrides_enabled = true
 ```
 ---
 
@@ -87,6 +88,13 @@ description: Global switch for [annotation-driven auto-upgrades](workload_annota
 default: `true`
 
 description: Global switch for the [same-tag rebuild check](workload_annotations.md#slackwatchdigest). When `true`, slackwatch compares the registry digest behind each watched tag with the digest it recorded on previous scans and notifies when the tag points to a new build. Set this to `false` to pause all digest checks: no digest is looked up, no observation is stored, no digest notification is sent, and no rebuilt image is auto-upgraded. A workload can still opt out on its own with the `slackwatch.digest` annotation. Overridable via `SLACKWATCH_SYSTEM.DIGEST_CHECK_ENABLED`.
+
+---
+
+#### poll_overrides_enabled
+default: `true`
+
+description: Global switch for [per-workload polling](workload_polling.md). When `true`, a workload with a polling override is checked on its own interval as well as on the `schedule`. Set this to `false` to pause all overrides: no override poll runs, stored overrides are kept, and setting or changing an override is refused with HTTP 409 and a message naming this setting. Listing and removing overrides still work. Overrides still expire while the switch is `false`, so an override that ends during the pause is gone when you turn it back on. The poller reads this setting on every tick, so a change to the config file applies without a restart. Overridable via `SLACKWATCH_SYSTEM.POLL_OVERRIDES_ENABLED`.
 
 ---
 
