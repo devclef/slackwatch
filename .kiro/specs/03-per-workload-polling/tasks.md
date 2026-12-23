@@ -105,7 +105,7 @@
     - Existing tests pass. This task adds no test; its decisions are tested in task 3.
   - _Requirements: R1.5, R2.2, R3.1, R4.4, R4.6, R4.7, R5.1, R5.2, R5.3, R5.4, R5.6, R7.2, R7.3_
 
-- [ ] 6. Add the polling override API
+- [x] 6. Add the polling override API
   - Agent: `backend-dev` · Depends on: 2, 3
   - Scope: `src/api.rs`
   - Design: "R8 API"; "Tests" (row `src/api.rs`)
