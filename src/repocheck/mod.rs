@@ -81,8 +81,8 @@ fn describe_fetch_error(image: &str, err: &OciDistributionError, with_credential
 
 /// Some registries (GHCR for sure) answer `tags/list` with
 /// `{"name":"…","tags":null}` — most notably when the `last` cursor points
-/// at or beyond the end of their internal tag ordering, and for empty or
-/// repositories the request is not allowed to see. The strict `TagResponse`
+/// at or beyond the end of their internal tag ordering, and for empty
+/// repositories or ones the request may not see. The strict `TagResponse`
 /// deserialiser in oci-distribution rejects that with an opaque serde
 /// error, so detect it explicitly instead of surfacing it.
 fn is_null_tags_error(err: &OciDistributionError) -> bool {
