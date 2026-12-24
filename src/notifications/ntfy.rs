@@ -200,13 +200,18 @@ fn build_digest_payloads(changes: &[DigestChange], topic: &str) -> Vec<Payload> 
         .enumerate()
         .map(|(i, chunk)| {
             let part = i + 1;
-            let title = if total > 1 {
-                format!("SlackWatch: image rebuilt ({}/{})", part, total)
+            let names: Vec<&str> = chunk.iter().map(|c| c.name.as_str()).collect();
+            let what = if chunk.len() == 1 {
+                "image rebuilt"
             } else {
-                "SlackWatch: image rebuilt".to_string()
+                "images rebuilt"
             };
+            let mut title = format!("{}: {}", title_names(&names), what);
+            if total > 1 {
+                title.push_str(&format!(" ({}/{})", part, total));
+            }
 
-            let mut message = "**Image changed under the same tag**\n\n".to_string();
+            let mut message = String::new();
             for change in *chunk {
                 let suffix = match change.running {
                     RunningState::OnOldBuild => " — pods still run the old build",
@@ -544,10 +549,9 @@ mod tests {
         assert_eq!(payloads.len(), 1);
         assert_eq!(
             payloads[0].title.as_deref(),
-            Some("SlackWatch: image rebuilt")
+            Some("api, web: images rebuilt")
         );
         let expected = concat!(
-            "**Image changed under the same tag**\n\n",
             "- **api** (`ghcr.io/acme/api`): `0123456789ab` → `fedcba987654`\n",
             "- **web** (`ghcr.io/acme/web`): `aaaaaaaaaaaa` → `bbbbbbbbbbbb`\n",
             "\n",
@@ -621,15 +625,15 @@ mod tests {
         assert_eq!(payloads.len(), 3);
         assert_eq!(
             payloads[0].title.as_deref(),
-            Some("SlackWatch: image rebuilt (1/3)")
+            Some("wl0, wl1 +8 more: images rebuilt (1/3)")
         );
         assert_eq!(
             payloads[1].title.as_deref(),
-            Some("SlackWatch: image rebuilt (2/3)")
+            Some("wl10, wl11 +8 more: images rebuilt (2/3)")
         );
         assert_eq!(
             payloads[2].title.as_deref(),
-            Some("SlackWatch: image rebuilt (3/3)")
+            Some("wl20: image rebuilt (3/3)")
         );
         let counts: Vec<usize> = payloads
             .iter()
@@ -670,14 +674,91 @@ mod tests {
         let payloads = build_digest_payloads(&changes, "topic");
 
         assert_eq!(payloads.len(), 1);
-        assert_eq!(
-            payloads[0].title.as_deref(),
-            Some("SlackWatch: image rebuilt")
-        );
+        assert_eq!(payloads[0].title.as_deref(), Some("api: image rebuilt"));
         assert_eq!(payloads[0].priority, Priority::Low);
         assert!(payloads[0].markdown);
         assert_eq!(payloads[0].tags, Some(vec!["Digest".to_string()]));
         assert_eq!(action_count(&payloads[0]), 0);
+    }
+
+    fn named_digest_changes(names: &[&str]) -> Vec<DigestChange> {
+        names
+            .iter()
+            .map(|n| {
+                digest_change(
+                    n,
+                    "ghcr.io/acme/app",
+                    "sha256:0000000000000000",
+                    "sha256:1111111111111111",
+                    RunningState::Unknown,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn digest_title_names_one_workload() {
+        let payloads = build_digest_payloads(&named_digest_changes(&["web"]), "topic");
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].title.as_deref(), Some("web: image rebuilt"));
+    }
+
+    #[test]
+    fn digest_title_names_two_workloads() {
+        let payloads = build_digest_payloads(&named_digest_changes(&["web", "api"]), "topic");
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("web, api: images rebuilt")
+        );
+    }
+
+    #[test]
+    fn digest_title_names_three_and_five_workloads() {
+        let three = build_digest_payloads(&named_digest_changes(&["web", "api", "db"]), "topic");
+        assert_eq!(
+            three[0].title.as_deref(),
+            Some("web, api +1 more: images rebuilt")
+        );
+        let five = build_digest_payloads(
+            &named_digest_changes(&["web", "api", "db", "cache", "queue"]),
+            "topic",
+        );
+        assert_eq!(
+            five[0].title.as_deref(),
+            Some("web, api +3 more: images rebuilt")
+        );
+    }
+
+    #[test]
+    fn digest_title_split_names_each_chunk() {
+        let names: Vec<String> = (0..25).map(|i| format!("n{}", i)).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let payloads = build_digest_payloads(&named_digest_changes(&refs), "topic");
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(
+            payloads[0].title.as_deref(),
+            Some("n0, n1 +8 more: images rebuilt (1/3)")
+        );
+        assert_eq!(
+            payloads[1].title.as_deref(),
+            Some("n10, n11 +8 more: images rebuilt (2/3)")
+        );
+        assert_eq!(
+            payloads[2].title.as_deref(),
+            Some("n20, n21 +3 more: images rebuilt (3/3)")
+        );
+    }
+
+    #[test]
+    fn digest_message_starts_with_first_change_and_keeps_pull_policy_note() {
+        let payloads = build_digest_payloads(&named_digest_changes(&["web", "api"]), "topic");
+        let message = payloads[0].message.as_str();
+        assert!(message.starts_with("- **web**"));
+        assert!(!message.contains("Image changed under the same tag"));
+        assert!(message.ends_with(
+            "A restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy."
+        ));
     }
 
     #[test]
