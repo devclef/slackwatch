@@ -1,3 +1,5 @@
+mod credentials;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -8,6 +10,8 @@ use oci_distribution::client::{Client, ClientConfig};
 use oci_distribution::errors::{OciDistributionError, OciErrorCode};
 use oci_distribution::secrets::RegistryAuth;
 use oci_distribution::Reference;
+
+use credentials::RegistryCredentials;
 
 /// Hard timeout for a single registry request. oci-distribution builds its
 /// HTTP client without any timeout, so a stalled response (observed on
@@ -414,11 +418,16 @@ where
 ///
 /// `fetch` receives the tag-only reference the digest is asked for, so a
 /// reference with both a tag and a digest is looked up by its tag rather
-/// than by the pinned digest. Taking the request as a parameter keeps the
-/// lookup testable without a real registry.
-async fn lookup_digest<F>(image: &str, mut fetch: F) -> Result<Option<String>, String>
+/// than by the pinned digest, and the auth `credentials` hold for its
+/// registry. Taking the request as a parameter keeps the lookup testable
+/// without a real registry.
+async fn lookup_digest<F>(
+    image: &str,
+    credentials: &RegistryCredentials,
+    mut fetch: F,
+) -> Result<Option<String>, String>
 where
-    F: FnMut(&Reference) -> DigestFuture<'static>,
+    F: FnMut(&Reference, &RegistryAuth) -> DigestFuture<'static>,
 {
     let reference = Reference::try_from(image).map_err(|e| e.to_string())?;
     let Some(tag) = reference.tag() else {
@@ -430,9 +439,10 @@ where
         tag.to_owned(),
     );
     let registry = tag_reference.registry().to_owned();
+    let auth = credentials.auth_for(&registry);
     log::info!("Fetching digest for image: {:?}", tag_reference.tag());
 
-    let attempt = || fetch(&tag_reference);
+    let attempt = || fetch(&tag_reference, &auth);
     let digest = digest_with_retries(&registry, image, attempt)
         .await
         .map_err(|e| describe_fetch_error(image, &e))?;
@@ -455,17 +465,14 @@ pub async fn get_digest_for_image(image: &str) -> Result<Option<String>, String>
 
     // The closure clones the (cheap, reference-counted) client per attempt
     // so the boxed future owns everything it needs.
-    let fetch = |reference: &Reference| -> DigestFuture<'static> {
+    let fetch = |reference: &Reference, auth: &RegistryAuth| -> DigestFuture<'static> {
         let client = client.clone();
         let reference = reference.clone();
-        Box::pin(async move {
-            client
-                .fetch_manifest_digest(&reference, &RegistryAuth::Anonymous)
-                .await
-        })
+        let auth = auth.clone();
+        Box::pin(async move { client.fetch_manifest_digest(&reference, &auth).await })
     };
 
-    lookup_digest(image, fetch).await
+    lookup_digest(image, credentials::configured(), fetch).await
 }
 
 /// Identify the repository an image's tags are listed from
@@ -476,6 +483,38 @@ pub fn repository_key(image: &str) -> String {
         Ok(reference) => format!("{}/{}", reference.registry(), reference.repository()),
         Err(_) => image.to_owned(),
     }
+}
+
+/// Collect all tags of `image`, asking `fetch` for each `tags/list` page.
+///
+/// `fetch` receives the image's reference, the auth `credentials` hold for
+/// its registry and the pagination cursor. Taking the request as a
+/// parameter keeps the lookup testable without a real registry.
+async fn lookup_tags<F>(
+    image: &str,
+    max_pages: usize,
+    credentials: &RegistryCredentials,
+    mut fetch: F,
+) -> Result<(Vec<String>, bool), Box<dyn std::error::Error>>
+where
+    F: FnMut(&Reference, &RegistryAuth, Option<&str>) -> PageFuture<'static>,
+{
+    let reference = Reference::try_from(image)?;
+    let auth = credentials.auth_for(reference.registry());
+    log::info!("Fetching tags for image: {:?}", reference.tag());
+
+    let fetch_page = |last_tag: Option<&str>| fetch(&reference, &auth, last_tag);
+    let (mut all_tags, exhausted) = collect_tag_pages(max_pages, image, fetch_page)
+        .await
+        .map_err(|e| describe_fetch_error(image, &e))?;
+
+    // Registries can return overlapping pages when the cursor behaviour is
+    // off; deduplicate before handing the list to the version comparator.
+    all_tags.sort();
+    all_tags.dedup();
+
+    log::info!("Total number of tags collected: {}", all_tags.len());
+    Ok((all_tags, exhausted))
 }
 
 /// Fetch all tags for `image` from its registry.
@@ -489,14 +528,14 @@ pub async fn get_tags_for_image(
     image: &str,
     max_pages: usize,
 ) -> Result<(Vec<String>, bool), Box<dyn std::error::Error>> {
-    let reference = Reference::try_from(image)?;
-    let auth = RegistryAuth::Anonymous;
     let client = Client::new(ClientConfig::default());
-    log::info!("Fetching tags for image: {:?}", reference.tag());
 
     // The closure clones the (cheap, reference-counted) client per page so
     // the boxed future owns everything it needs.
-    let fetch_page = |last_tag: Option<&str>| -> PageFuture<'static> {
+    let fetch = |reference: &Reference,
+                 auth: &RegistryAuth,
+                 last_tag: Option<&str>|
+     -> PageFuture<'static> {
         let client = client.clone();
         let reference = reference.clone();
         let auth = auth.clone();
@@ -507,18 +546,7 @@ pub async fn get_tags_for_image(
         })
     };
 
-    let (mut all_tags, exhausted) = collect_tag_pages(max_pages, image, fetch_page)
-        .await
-        .map_err(|e| describe_fetch_error(image, &e))?;
-
-    // Registries can return overlapping pages when the cursor behaviour is
-    // off; deduplicate before handing the list to the version comparator.
-    all_tags.sort();
-    all_tags.dedup();
-
-    log::info!("Total number of tags collected: {}", all_tags.len());
-
-    Ok((all_tags, exhausted))
+    lookup_tags(image, max_pages, credentials::configured(), fetch).await
 }
 
 #[cfg(test)]
@@ -779,14 +807,15 @@ mod tests {
 
     /// A digest answer served by a fake registry, so the lookup can be
     /// exercised without any network access.
-    fn digest_answer(digest: &'static str) -> impl FnMut(&Reference) -> DigestFuture<'static> {
-        move |_reference| Box::pin(async move { Ok(digest.to_owned()) })
+    fn digest_answer(digest: &'static str) -> impl FnMut(&Reference, &RegistryAuth) -> DigestFuture<'static> {
+        move |_reference, _auth| Box::pin(async move { Ok(digest.to_owned()) })
     }
 
     #[tokio::test]
     async fn digest_lookup_returns_digest_on_success() {
         let digest = lookup_digest(
             "digest-test-1.invalid/team/app:1.2.3",
+            &RegistryCredentials::default(),
             digest_answer("sha256:0123456789abcdef"),
         )
         .await
@@ -797,11 +826,12 @@ mod tests {
     #[tokio::test]
     async fn digest_only_reference_has_no_tag_to_look_up() {
         // Nothing can move under a pinned digest, so no request is made.
-        let fetch = |_reference: &Reference| -> DigestFuture<'static> {
+        let fetch = |_reference: &Reference, _auth: &RegistryAuth| -> DigestFuture<'static> {
             panic!("a digest-only reference must not be looked up")
         };
         let digest = lookup_digest(
             "digest-only.invalid/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            &RegistryCredentials::default(),
             fetch,
         )
         .await
@@ -827,6 +857,7 @@ mod tests {
     async fn digest_lookup_rejects_an_empty_digest() {
         let err = lookup_digest(
             "digest-test-2.invalid/team/app:1.2.3",
+            &RegistryCredentials::default(),
             digest_answer("   \n"),
         )
         .await
@@ -841,11 +872,11 @@ mod tests {
     async fn digest_lookup_of_pinned_reference_uses_its_tag() {
         let image = "digest-test-3.invalid/team/app:1.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let mut asked: Option<Reference> = None;
-        let fetch = |reference: &Reference| -> DigestFuture<'static> {
+        let fetch = |reference: &Reference, _auth: &RegistryAuth| -> DigestFuture<'static> {
             asked = Some(reference.clone());
             Box::pin(async { Ok("sha256:fedcba9876543210".to_owned()) })
         };
-        let digest = lookup_digest(image, fetch).await.unwrap();
+        let digest = lookup_digest(image, &RegistryCredentials::default(), fetch).await.unwrap();
         assert_eq!(digest.as_deref(), Some("sha256:fedcba9876543210"));
 
         // The pinned digest must not be what is asked for: only the tag.
@@ -870,7 +901,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_in = Arc::clone(&calls);
         let image = "digest-retry-rate-limit.invalid/team/app:1.2.3";
-        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+        let fetch = move |_reference: &Reference, _auth: &RegistryAuth| -> DigestFuture<'static> {
             let attempt = calls_in.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 if attempt == 0 {
@@ -884,7 +915,7 @@ mod tests {
         let started = std::time::Instant::now();
         let digest = tokio::time::timeout(
             Duration::from_secs(2),
-            lookup_digest(image, fetch),
+            lookup_digest(image, &RegistryCredentials::default(), fetch),
         )
         .await
         .expect("the retry must not take longer than the pacing delay")
@@ -911,7 +942,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_in = Arc::clone(&calls);
         let image = "digest-retry-other-error.invalid/team/app:1.2.3";
-        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+        let fetch = move |_reference: &Reference, _auth: &RegistryAuth| -> DigestFuture<'static> {
             calls_in.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 Err(OciDistributionError::ServerError {
@@ -926,7 +957,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            lookup_digest(image, fetch),
+            lookup_digest(image, &RegistryCredentials::default(), fetch),
         )
         .await
         .expect("a non-429 failure must not be retried")
@@ -954,7 +985,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_in = Arc::clone(&calls);
         let image = "digest-retry-long-hint.invalid/team/app:1.2.3";
-        let fetch = move |_reference: &Reference| -> DigestFuture<'static> {
+        let fetch = move |_reference: &Reference, _auth: &RegistryAuth| -> DigestFuture<'static> {
             calls_in.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 Err(rate_limit_error("retry-after: 1h, allowed: 0/minute"))
@@ -964,7 +995,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            lookup_digest(image, fetch),
+            lookup_digest(image, &RegistryCredentials::default(), fetch),
         )
         .await
         .expect("a retry-after above MAX_PACE must not be waited for")
@@ -980,5 +1011,76 @@ mod tests {
         );
         let expected = rate_limit_error("retry-after: 1h, allowed: 0/minute");
         assert_eq!(err, describe_fetch_error(image, &expected));
+    }
+
+    /// Fake credentials for one private registry.
+    fn private_registry(host: &str) -> RegistryCredentials {
+        credentials::from_document(&serde_json::json!({
+            "auths": { host: { "username": "fake-user", "password": "fake-pass" } }
+        }))
+    }
+
+    fn fake_auth() -> RegistryAuth {
+        RegistryAuth::Basic("fake-user".to_owned(), "fake-pass".to_owned())
+    }
+
+    #[tokio::test]
+    async fn digest_lookup_uses_the_credentials_of_its_registry() {
+        for (key, image, expected) in [
+            ("digest-auth.invalid", "digest-auth.invalid/team/app:1.2.3", fake_auth()),
+            ("https://index.docker.io/v1/", "nginx:1.2.3", fake_auth()),
+            ("https://index.docker.io/v1/", "docker.io/team/app:1.2.3", fake_auth()),
+            (
+                "digest-auth.invalid",
+                "digest-auth-other.invalid/team/app:1.2.3",
+                RegistryAuth::Anonymous,
+            ),
+        ] {
+            let mut used = Vec::new();
+            let fetch = |_reference: &Reference, auth: &RegistryAuth| -> DigestFuture<'static> {
+                used.push(auth.clone());
+                Box::pin(async { Ok("sha256:0123456789abcdef".to_owned()) })
+            };
+            lookup_digest(image, &private_registry(key), fetch)
+                .await
+                .unwrap();
+            assert_eq!(used, [expected], "{image}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tag_lookup_uses_the_credentials_of_its_registry() {
+        for (key, image, expected) in [
+            ("tags-auth.invalid", "tags-auth.invalid/team/app:1.2.3", fake_auth()),
+            ("https://index.docker.io/v1/", "nginx:1.2.3", fake_auth()),
+            ("https://index.docker.io/v1/", "docker.io/team/app:1.2.3", fake_auth()),
+            (
+                "tags-auth.invalid",
+                "tags-auth-other.invalid/team/app:1.2.3",
+                RegistryAuth::Anonymous,
+            ),
+        ] {
+            // Two pages, so that the auth is checked on every request.
+            let mut used = Vec::new();
+            let mut cursors = Vec::new();
+            let fetch = |reference: &Reference,
+                         auth: &RegistryAuth,
+                         last: Option<&str>|
+             -> PageFuture<'static> {
+                assert_eq!(reference.tag(), Some("1.2.3"));
+                used.push(auth.clone());
+                cursors.push(last.map(str::to_owned));
+                let page = if last.is_none() { tag_page(0, 150) } else { tag_page(149, 20) };
+                Box::pin(async move { Ok(page) })
+            };
+            let (tags, exhausted) = lookup_tags(image, 10, &private_registry(key), fetch)
+                .await
+                .unwrap();
+            assert_eq!(used, [expected.clone(), expected], "{image}");
+            assert_eq!(cursors, [None, Some("tag-00149".to_owned())]);
+            // The tag both pages contain is listed once.
+            assert_eq!(tags, tag_page(0, 169));
+            assert!(!exhausted);
+        }
     }
 }
