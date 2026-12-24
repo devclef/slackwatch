@@ -40,7 +40,7 @@ The notification line for each change ends according to what the pods are runnin
 
 Notes:
 - A restart pulls the new build only with `imagePullPolicy: Always` or on a node without a cached copy of the tag.
-- Private images are not supported because registry lookups are anonymous.
+- Private images need registry credentials: see [Private registries](configuration.md#private-registries).
 
 #### Redeploy when a tag is rebuilt
 
