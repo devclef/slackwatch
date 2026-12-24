@@ -11,6 +11,7 @@ Slackwatch supports configuration via a TOML file. The default location is `~/.s
 - [System Configuration](#system-configuration)
 - [Notifications Configuration](#notifications-configuration)
 - [GitOps Configuration](#gitops-configuration)
+- [Private registries](#private-registries)
 - [Complete configuration file](#complete-configuration-file)
 
 
@@ -265,6 +266,67 @@ description: The email to use when syncing changes.
 [[gitops]]
 
 
+
+#### Private registries
+
+By default SlackWatch reads image tags and digests anonymously. To watch images in a private registry, set the environment variable `REGISTRY_AUTH_CONFIG`.
+
+Its value is the **content** of a Docker `config.json`, not a path to one. It can only be set as an environment variable; there is no setting for it in the configuration file.
+
+```json
+{
+  "auths": {
+    "https://index.docker.io/v1/": {
+      "auth": "ZmFrZS1odWItdXNlcjpmYWtlLWh1Yi10b2tlbg=="
+    },
+    "registry.example.com:5000": {
+      "username": "fake-user",
+      "password": "fake-token"
+    }
+  }
+}
+```
+
+Each entry under `auths` holds credentials in one of two forms:
+
+- `auth`: the base64 encoding of `username:password`. The value above is `fake-hub-user:fake-hub-token`.
+- `username` and `password` in plain text. They are ignored when `auth` is set.
+
+How entries are used:
+
+- An entry is matched by registry host, including the port. A scheme and any path in the key are ignored, so `registry.example.com/team-a` applies to all of `registry.example.com`. If several keys name the same host, only one of them is used.
+- For Docker Hub, use the key `https://index.docker.io/v1/`, as `docker login` does.
+- A registry without an entry is read anonymously.
+- The same credentials are used for tag lookups and for the [same-tag rebuild check](workload_annotations.md#slackwatchdigest).
+- Credential helpers (`credsStore`, `credHelpers`) and `identitytoken` are not supported. If `docker login` stored your credentials in a helper, your local `config.json` does not contain them, so write the entry yourself.
+- If the document is not valid JSON or has no `auths` object, SlackWatch logs one warning and reads every registry anonymously. Entries without usable credentials are skipped, with one warning that gives their number.
+- The variable is read once, so restart the pod after changing the Secret.
+
+SlackWatch only reads from registries. Use a token that is read-only and can only pull, not your account password.
+
+##### Set it with the Helm chart
+
+Keep the document in a Secret in the namespace SlackWatch runs in. A pod cannot read Secrets from other namespaces, so a pull secret that lives next to your workload has to be copied. A Secret of type `kubernetes.io/dockerconfigjson` works with the key `.dockerconfigjson`:
+
+```bash
+kubectl create secret generic registry-auth \
+  --namespace slackwatch \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=./config.json
+```
+
+Then point `customEnv` at it in your Helm values:
+
+```yaml
+customEnv:
+  REGISTRY_AUTH_CONFIG:
+    fromSecret:
+      enabled: true
+      secretName: "registry-auth"
+      key: ".dockerconfigjson"
+```
+
+---
 
 ### Complete configuration file
 ```toml
