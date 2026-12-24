@@ -41,23 +41,48 @@ const PAGE_SIZE: Option<usize> = Some(1500);
 /// Must stay well below the 1000-tag page cap GHCR applies.
 const SHORT_PAGE_THRESHOLD: usize = 100;
 
-/// Translate opaque registry-client errors into actionable messages.
-fn describe_fetch_error(image: &str, err: &OciDistributionError) -> String {
+/// Whether a lookup with this auth sends credentials. Error messages are
+/// built from this flag alone, so they never see the credentials.
+fn uses_credentials(auth: &RegistryAuth) -> bool {
+    matches!(auth, RegistryAuth::Basic(..))
+}
+
+/// Whether the registry refused access, as opposed to failing otherwise.
+fn is_refused(err: &OciDistributionError) -> bool {
     match err {
         OciDistributionError::UnauthorizedError { .. }
-        | OciDistributionError::AuthenticationFailure(_) => {
-            format!(
-                "registry requires authentication for {image} (anonymous access denied, e.g. Docker Hub now restricts anonymous pulls of popular repositories)"
-            )
-        }
-        other => other.to_string(),
+        | OciDistributionError::AuthenticationFailure(_) => true,
+        OciDistributionError::RegistryError { envelope, .. } => envelope
+            .errors
+            .iter()
+            .any(|e| matches!(e.code, OciErrorCode::Unauthorized | OciErrorCode::Denied)),
+        _ => false,
+    }
+}
+
+/// Translate opaque registry-client errors into actionable messages.
+///
+/// The message for a refused lookup leaves out the registry's own text,
+/// because a server could echo the credentials it was sent.
+fn describe_fetch_error(image: &str, err: &OciDistributionError, with_credentials: bool) -> String {
+    if !is_refused(err) {
+        return err.to_string();
+    }
+    if with_credentials {
+        format!(
+            "registry refused the configured credentials for {image} (check the registry's entry in REGISTRY_AUTH_CONFIG and its access to the repository)"
+        )
+    } else {
+        format!(
+            "registry requires authentication for {image} (no credentials were used; for a private image, add an entry for its registry to REGISTRY_AUTH_CONFIG)"
+        )
     }
 }
 
 /// Some registries (GHCR for sure) answer `tags/list` with
 /// `{"name":"…","tags":null}` — most notably when the `last` cursor points
 /// at or beyond the end of their internal tag ordering, and for empty or
-/// not-anonymously-visible repositories. The strict `TagResponse`
+/// repositories the request is not allowed to see. The strict `TagResponse`
 /// deserialiser in oci-distribution rejects that with an opaque serde
 /// error, so detect it explicitly instead of surfacing it.
 fn is_null_tags_error(err: &OciDistributionError) -> bool {
@@ -361,7 +386,7 @@ where
             Err(e) if is_null_tags_error(&e) => {
                 if all_tags.is_empty() {
                     log::warn!(
-                        "Registry returned a null tag list for {} (repository is empty or not anonymously accessible)",
+                        "Registry returned a null tag list for {} (repository is empty or not visible with the access used)",
                         image
                     );
                 } else {
@@ -445,7 +470,7 @@ where
     let attempt = || fetch(&tag_reference, &auth);
     let digest = digest_with_retries(&registry, image, attempt)
         .await
-        .map_err(|e| describe_fetch_error(image, &e))?;
+        .map_err(|e| describe_fetch_error(image, &e, uses_credentials(&auth)))?;
     let digest = digest.trim();
     if digest.is_empty() {
         return Err(format!("registry returned no digest for {image}"));
@@ -506,7 +531,7 @@ where
     let fetch_page = |last_tag: Option<&str>| fetch(&reference, &auth, last_tag);
     let (mut all_tags, exhausted) = collect_tag_pages(max_pages, image, fetch_page)
         .await
-        .map_err(|e| describe_fetch_error(image, &e))?;
+        .map_err(|e| describe_fetch_error(image, &e, uses_credentials(&auth)))?;
 
     // Registries can return overlapping pages when the cursor behaviour is
     // off; deduplicate before handing the list to the version comparator.
@@ -791,18 +816,85 @@ mod tests {
         let err = OciDistributionError::UnauthorizedError {
             url: "https://registry-1.docker.io/v2/foo/bar/tags/list".to_string(),
         };
-        let msg = describe_fetch_error("foo/bar", &err);
+        let msg = describe_fetch_error("foo/bar", &err, false);
         assert!(msg.contains("requires authentication") && msg.contains("foo/bar"));
+    }
+
+    fn registry_error(code: &str, message: &str) -> OciDistributionError {
+        let envelope = serde_json::from_value(serde_json::json!({
+            "errors": [{ "code": code, "message": message, "detail": message }]
+        }))
+        .unwrap();
+        OciDistributionError::RegistryError {
+            envelope,
+            url: format!("https://reg.invalid/v2/foo/tags/list?echo={message}"),
+        }
+    }
+
+    /// Every kind of refused answer, each with `text` wherever the registry
+    /// could put it.
+    fn refused_errors(text: &str) -> Vec<OciDistributionError> {
+        vec![
+            OciDistributionError::UnauthorizedError {
+                url: format!("https://reg.invalid/v2/foo/tags/list?echo={text}"),
+            },
+            OciDistributionError::AuthenticationFailure(text.to_owned()),
+            registry_error("UNAUTHORIZED", text),
+            registry_error("DENIED", text),
+        ]
+    }
+
+    fn assert_says_credentials_were_refused(message: &str, image: &str) {
+        for part in ["refused the configured credentials", image, "REGISTRY_AUTH_CONFIG"] {
+            assert!(message.contains(part), "no {part:?} in {message}");
+        }
+        assert!(!message.contains("no credentials were used"), "{message}");
+    }
+
+    fn assert_says_no_credentials_were_used(message: &str, image: &str) {
+        for part in [
+            "requires authentication",
+            "no credentials were used",
+            image,
+            "REGISTRY_AUTH_CONFIG",
+        ] {
+            assert!(message.contains(part), "no {part:?} in {message}");
+        }
+        assert!(!message.contains("configured credentials"), "{message}");
+    }
+
+    #[test]
+    fn refused_errors_say_whether_credentials_were_used() {
+        let image = "reg.invalid/team/app:1.2.3";
+        for err in refused_errors("server-text") {
+            let with = describe_fetch_error(image, &err, true);
+            assert_says_credentials_were_refused(&with, image);
+            let without = describe_fetch_error(image, &err, false);
+            assert_says_no_credentials_were_used(&without, image);
+            for message in [with, without] {
+                assert!(!message.contains("server-text"), "{message}");
+            }
+        }
     }
 
     #[test]
     fn other_errors_pass_through() {
-        let err = OciDistributionError::ServerError {
-            code: 500,
-            url: "https://reg/v2/foo/tags/list".to_string(),
-            message: "boom".to_string(),
-        };
-        assert_eq!(describe_fetch_error("foo", &err), err.to_string());
+        for err in [
+            OciDistributionError::ServerError {
+                code: 500,
+                url: "https://reg/v2/foo/tags/list".to_string(),
+                message: "boom".to_string(),
+            },
+            registry_error("NAME_UNKNOWN", "repository name not known"),
+            rate_limit_error("retry-after: 1h, allowed: 0/minute"),
+        ] {
+            for with_credentials in [true, false] {
+                assert_eq!(
+                    describe_fetch_error("foo", &err, with_credentials),
+                    err.to_string()
+                );
+            }
+        }
     }
 
     /// A digest answer served by a fake registry, so the lookup can be
@@ -976,7 +1068,7 @@ mod tests {
                 .to_string(),
             message: "boom".to_string(),
         };
-        assert_eq!(err, describe_fetch_error(image, &expected));
+        assert_eq!(err, describe_fetch_error(image, &expected, false));
     }
 
     #[tokio::test]
@@ -1010,7 +1102,7 @@ mod tests {
             "a long retry-after should not be slept through: {elapsed:?}"
         );
         let expected = rate_limit_error("retry-after: 1h, allowed: 0/minute");
-        assert_eq!(err, describe_fetch_error(image, &expected));
+        assert_eq!(err, describe_fetch_error(image, &expected, false));
     }
 
     /// Fake credentials for one private registry.
@@ -1081,6 +1173,58 @@ mod tests {
             // The tag both pages contain is listed once.
             assert_eq!(tags, tag_page(0, 169));
             assert!(!exhausted);
+        }
+    }
+
+    /// The base64 `auth` value of [`fake_auth`].
+    const FAKE_AUTH_VALUE: &str = "ZmFrZS11c2VyOmZha2UtcGFzcw==";
+
+    /// The errors both lookups return for `image` when the registry refuses
+    /// it, for every kind of refusal. The refusal echoes the username, the
+    /// password and the base64 value.
+    async fn refused_lookups(image: &str, credentials: &RegistryCredentials) -> Vec<String> {
+        let echo = format!("fake-user fake-pass {FAKE_AUTH_VALUE}");
+        let mut messages = Vec::new();
+        for kind in 0..refused_errors(&echo).len() {
+            let tags = lookup_tags(image, 10, credentials, |_, _, _| {
+                let err = refused_errors(&echo).swap_remove(kind);
+                Box::pin(async move { Err(err) })
+            })
+            .await;
+            messages.push(tags.unwrap_err().to_string());
+
+            let digest = lookup_digest(image, credentials, |_, _| {
+                let err = refused_errors(&echo).swap_remove(kind);
+                Box::pin(async move { Err(err) })
+            })
+            .await;
+            messages.push(digest.unwrap_err());
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn refused_lookups_do_not_leak_credentials() {
+        let image = "refused-auth.invalid/team/app:1.2.3";
+        let credentials = credentials::from_document(&serde_json::json!({
+            "auths": { "refused-auth.invalid": { "auth": FAKE_AUTH_VALUE } }
+        }));
+        // The echoed values are the ones really in use.
+        assert_eq!(credentials.auth_for("refused-auth.invalid"), fake_auth());
+
+        for message in refused_lookups(image, &credentials).await {
+            assert_says_credentials_were_refused(&message, image);
+            for secret in ["fake-user", "fake-pass", FAKE_AUTH_VALUE] {
+                assert!(!message.contains(secret), "{secret} leaked: {message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_lookups_without_an_entry_say_so() {
+        let image = "refused-other.invalid/team/app:1.2.3";
+        for message in refused_lookups(image, &private_registry("refused-auth.invalid")).await {
+            assert_says_no_credentials_were_used(&message, image);
         }
     }
 }

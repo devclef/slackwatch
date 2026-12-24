@@ -302,6 +302,8 @@ How entries are used:
 - If the document is not valid JSON or has no `auths` object, SlackWatch logs one warning and reads every registry anonymously. Entries without usable credentials are skipped, with one warning that gives their number.
 - The variable is read once, so restart the pod after changing the Secret.
 
+When a registry refuses a lookup, the error says whether credentials were used. `registry refused the configured credentials` means the entry was sent but is wrong, expired or has no access to the repository; `registry requires authentication` with `no credentials were used` means that no usable entry matches the image's registry host.
+
 SlackWatch only reads from registries. Use a token that is read-only and can only pull, not your account password.
 
 ##### Set it with the Helm chart
